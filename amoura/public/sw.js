@@ -4,7 +4,7 @@
 // Only the app's own files are kept. Messages, pictures and everything else
 // private always come live from the server and are never stored here.
 
-const CACHE = 'amoura-shell-v6';
+const CACHE = 'amoura-shell-v9';
 const SHELL = ['/', '/styles.css', '/app.js', '/calls.js', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
@@ -37,6 +37,23 @@ self.addEventListener('fetch', (event) => {
       })
       .catch(() => caches.match(request, { ignoreSearch: true })),
   );
+});
+
+self.addEventListener('push', (event) => {
+  let message = {};
+  try { message = event.data ? event.data.json() : {}; } catch { /* Empty push payloads use the fallback title. */ }
+  const options = {
+    body: message.body || 'You have a new message.',
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    tag: message.tag || 'amoura-message',
+    renotify: Boolean(message.important),
+    requireInteraction: Boolean(message.important),
+    vibrate: message.important ? [110, 70, 110, 70, 220] : [140],
+    actions: [{ action: 'reply', title: 'Reply' }, { action: 'open', title: 'Open' }],
+    data: { url: message.url || '/', important: Boolean(message.important) },
+  };
+  event.waitUntil(self.registration.showNotification(message.title || 'Amoura', options));
 });
 
 self.addEventListener('notificationclick', (event) => {

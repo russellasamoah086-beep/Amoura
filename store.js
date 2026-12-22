@@ -24,6 +24,7 @@ const emptyDatabase = () => ({
   stories: [],  // 24-hour "moments"
   files: {},    // fileId -> { owner, type, purpose }
   resets: {},   // hashed password-reset token -> { username, expires }
+  pushSubscriptions: {}, // username -> browser push subscriptions
   reports: [],  // reports sent in by users, for the admin page
 });
 
