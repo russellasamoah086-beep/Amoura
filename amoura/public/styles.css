@@ -94,6 +94,9 @@ main { min-width: 0; min-height: 0; overflow: auto; }
 .typing { min-height: 1.4rem; padding: 0 1rem; color: var(--muted); font-size: .85rem; }
 .composer { display: flex; gap: .4rem; align-items: center; padding: .6rem; border-top: 1px solid var(--line); }
 .composer textarea { resize: none; height: 42px; }
+.composer .message-expiry { margin: 0; display: flex; align-items: center; gap: .25rem; font-size: .75rem; white-space: nowrap; }
+.messages { transition: background-color .2s ease; }
+.background-preview { min-height: 3.5rem; border-radius: .8rem; border: 1px solid var(--line); }
 .composer label.check { margin: 0; font-size: .8rem; white-space: nowrap; }
 .recording { background: #b3261e; color: white; }
 .empty { margin: auto; color: var(--muted); text-align: center; padding: 1rem; }

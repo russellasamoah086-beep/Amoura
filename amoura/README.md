@@ -10,14 +10,14 @@ A chat and interaction hub that runs in the browser and installs like an app.
 To try it alone, use a normal window for one account and a private window for another.
 
 ## Settings
-Set these as environment variables (on Railway: your service, then Variables).
+Set these as environment variables in your Render service's Environment settings.
 
 | Name | What it does |
 |---|---|
 | `DATA_DIR` | Where accounts and uploads are saved. On a host, point it at a volume, e.g. `/data` |
-| `PUBLIC_URL` | Your site's address, e.g. `https://amoura.up.railway.app`. Needed for reset emails |
+| `APP_URL` | Your site's address. Needed for reset links |
 | `ADMIN_USERS` | Usernames allowed to see the Admin tab, e.g. `yourname` |
-| `GMAIL_USER`, `GMAIL_APP_PASSWORD` | Send password-reset emails through Gmail |
+| `EMAIL_USER`, `EMAIL_PASS` | Gmail sender address and 16-character Google App Password (without spaces) |
 | `TURN_KEY_ID`, `TURN_API_TOKEN` | Cloudflare relay so calls work on strict networks |
 | `PORT` | Default 3000 (hosts usually set it for you) |
 
@@ -33,10 +33,9 @@ Names like "admin" and "support" cannot be registered.
 2. Turn on 2-Step Verification: myaccount.google.com, Security.
 3. In the same Security area, search for "App passwords" and create one called Amoura.
    Google shows 16 letters. Spaces do not matter.
-4. Set `GMAIL_USER` (the address) and `GMAIL_APP_PASSWORD` (the 16 letters), and set `PUBLIC_URL`.
-5. People add a recovery email under My profile, then use "Forgot your password?" on the sign-in page.
-Links work once and expire after an hour. Gmail limits sending to about 500 emails a day.
-Any other mail service works with `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`.
+4. Set `EMAIL_USER` (the Gmail address), `EMAIL_PASS` (the 16-character Google App Password without spaces), and `APP_URL` (your deployed site URL). Amoura sends through `smtp.gmail.com` on port 587.
+5. New accounts provide a recovery email at signup. Existing users can add or update it under My profile. Password-reset links are sent to that saved address after they enter their username on the sign-in page.
+Links work once and expire after an hour. Successful deliveries are recorded in Render Logs. Gmail limits sending to about 500 emails a day.
 
 ### Calls on strict networks (Cloudflare relay)
 1. Create a free Cloudflare account, open **Realtime**, then **TURN Server**, and create a key.
@@ -46,12 +45,11 @@ Cloudflare includes 1,000 GB of relay traffic a month free, then charges per GB.
 Without these settings, calls still work on most home networks using free STUN servers.
 Another relay can be used with `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL`.
 
-## Going live (Railway)
+## Going live (Render)
 1. Put this folder on GitHub (private repository, do not upload `data` or `node_modules`).
-2. Railway: New Project, Deploy from GitHub repo, pick it.
-3. Add a **volume** mounted at `/data`, and set `DATA_DIR=/data`.
-4. Set the other settings above, then Settings, Networking, **Generate Domain**, and put that
-   address in `PUBLIC_URL`.
+2. Create a Render Web Service from the repository and keep the existing `npm start` start command.
+3. If using a persistent disk, mount it at `/data` and set `DATA_DIR=/data` so accounts and uploads persist across deploys.
+4. Set the other settings above, then use your deployed service URL as `APP_URL`.
 5. Run one copy of the server only.
 
 ## Install it as an app
@@ -60,7 +58,12 @@ Amoura is a web app that can be installed:
 - **iPhone/iPad (Safari):** Share, "Add to Home Screen".
 - **Windows/Mac (Chrome or Edge):** the install icon in the address bar.
 It then opens full screen with its own icon. It needs the HTTPS address from your host.
-Not included: store apps (Google Play, App Store) and notifications while the app is closed.
+After installation, Amoura offers an optional notification-permission prompt; you can also enable it later in My profile. Message alerts work while the site or installed app is open in the background. Push delivery after the app is fully closed needs a push service and is not included.
+
+## Messages and privacy
+- Moments disappear after 24 hours. New direct and group messages (including media and stickers) also disappear after 24 hours by default; uncheck **24h** before sending to keep a message.
+- Friends can suggest one of the available chat backgrounds. The background changes for both people only after the other person accepts.
+- **People online** shows signed-in users who are not blocked; send a friend request and wait for them to accept before messaging or calling.
 
 ## Things to know before opening it to the public
 - Data is one JSON file plus files on disk: back up `DATA_DIR`. Move to a real database as you grow.

@@ -17,6 +17,11 @@ let recorder = null;   // active voice-note recording
 let shownOnce = null;  // temporary URL of a view-once picture
 let drafts = {};       // unsaved edits on "My profile", kept across redraws
 let installPrompt = null; // the browser's "install this app" offer, when it makes one
+const CHAT_BACKGROUNDS = [
+  ['Forest', '#173a2f'], ['Ocean', '#203c62'], ['Plum', '#512e4a'],
+  ['Amber', '#51402a'], ['Slate', '#37424b'],
+];
+let shownBackgroundRequest = null;
 
 // ------------------------------------------------------------ tiny helpers ---
 
@@ -33,7 +38,7 @@ function h(tag, props = {}, ...children) {
   return node;
 }
 
-async function api(url, { method = 'GET', body, file } = {}) {
+async function api(url, { method = 'GET', body, file, retries = 0, timeoutMs = 0 } = {}) {
   const headers = { 'X-Amoura': '1' };
   let payload;
   if (file) {
@@ -43,9 +48,35 @@ async function api(url, { method = 'GET', body, file } = {}) {
     headers['Content-Type'] = 'application/json';
     payload = JSON.stringify(body);
   }
-  const response = await fetch(url, { method, headers, body: payload });
+  let response;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      response = await fetch(url, {
+        method, headers, body: payload, redirect: 'error',
+        ...(timeoutMs && typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      });
+    } catch (error) {
+      if (attempt < retries && (error instanceof TypeError || error.name === 'TimeoutError')) {
+        await new Promise((resolve) => setTimeout(resolve, 500 * (2 ** attempt)));
+        continue;
+      }
+      if (attempt > 0 && (error instanceof TypeError || error.name === 'TimeoutError')) {
+        throw new TypeError('Amoura is taking longer than usual to respond. Please try again; you are still on this page.');
+      }
+      throw error;
+    }
+    if (attempt < retries && [502, 503, 504].includes(response.status)) {
+      await response.body?.cancel();
+      await new Promise((resolve) => setTimeout(resolve, 500 * (2 ** attempt)));
+      continue;
+    }
+    break;
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (retries && [502, 503, 504].includes(response.status)) {
+      throw new TypeError('Amoura is taking longer than usual to respond. Please try again; you are still on this page.');
+    }
     if (response.status === 401 && state) signedOut();
     throw new Error(data.error || 'Something went wrong.');
   }
@@ -66,7 +97,7 @@ const attempt = (action) => async (...args) => {
   try { await action(...args); } catch (error) { toast(error.message); }
 };
 
-const post = (url, body = {}) => api(url, { method: 'POST', body });
+const post = (url, body = {}, options = {}) => api(url, { method: 'POST', body, ...options });
 const btn = (label, action, cls = '', title = '') =>
   h('button', { type: 'button', class: cls, title, onclick: attempt(action) }, label);
 
@@ -161,16 +192,17 @@ function renderWelcome(mode = 'signin') {
   const form = h('form', {
     onsubmit: attempt(async (event) => {
       event.preventDefault();
-      await post(joining ? '/api/register' : '/api/login', {
+      const endpoint = joining ? '/api/register' : '/api/login';
+      await post(endpoint, {
         username: username.value, name: name.value, email: email.value,
         password: password.value, adult: adult.checked,
-      });
+      }, joining ? {} : { retries: 4, timeoutMs: 15000 });
       await start();
     }),
   },
     h('label', {}, joining ? 'Pick a username (others search for this)' : 'Username', username),
     joining && h('label', {}, 'Display name', name),
-    joining && h('label', {}, 'Email (required; used for password resets)', email),
+    joining && h('label', {}, 'Recovery email (required; used only for password resets)', email),
     h('label', {}, 'Password', password),
     joining && h('label', { class: 'check' }, adult, 'I am 18 or older'),
     h('button', { type: 'submit', class: 'primary' }, joining ? 'Create account' : 'Sign in'));
@@ -184,19 +216,19 @@ function renderWelcome(mode = 'signin') {
 }
 
 function renderForgot() {
-  const email = h('input', { type: 'email', required: true, maxLength: 120, autocomplete: 'email', placeholder: 'you@example.com' });
+  const username = h('input', { required: true, maxLength: 20, autocomplete: 'username' });
   const form = h('form', {
     onsubmit: attempt(async (event) => {
       event.preventDefault();
-      const { message } = await post('/api/forgot-password', { email: email.value });
+      const { message } = await post('/api/forgot-password', { username: username.value });
       form.replaceChildren(h('p', {}, message), btn('Back to sign in', () => renderWelcome(), 'primary'));
     }),
   },
-    h('label', {}, 'Email address', email),
+    h('label', {}, 'Your username', username),
     h('button', { type: 'submit', class: 'primary' }, 'Email me a reset link'));
   showCard(
     h('h1', {}, 'Reset password'),
-    h('p', { class: 'muted' }, 'We will send a link to the recovery email saved on your account.'),
+    h('p', { class: 'muted' }, 'We will send a link to the recovery email saved on your profile.'),
     form,
     btn('Back to sign in', () => renderWelcome(), 'quiet'));
 }
@@ -330,23 +362,25 @@ function chatListRows() {
 function openChat(username) {
   view = 'chats';
   chatWith = username;
+  shownBackgroundRequest = null;
   messages = [];
   render();
 }
 
-function openShareMenu(who, viewOnceControl) {
+function openShareMenu(who, disappearAfterControl) {
   const once = h('input', { type: 'checkbox' });
   const content = h('div', { class: 'share-sheet' },
     h('h3', {}, 'Share something'),
     h('p', { class: 'muted' }, 'Choose a moment to send.'),
     h('label', { class: 'once-toggle' }, once, h('span', {}, 'View once', h('small', {}, 'Opens one time, then disappears'))),
     h('div', { class: 'share-grid' },
-      btn('▧  Photo or video', () => { closeModal(); pickFile('image/*,video/*', () => ({ purpose: 'message', to: who, viewOnce: once.checked ? '1' : '0' })); }, 'share-tile'),
-      btn('✦  Make a sticker', () => { closeModal(); openStickerMaker(who); }, 'share-tile')));
+      btn('▧  Photo or video', () => { closeModal(); pickFile('image/*,video/*', () => ({ purpose: 'message', to: who, viewOnce: once.checked ? '1' : '0', disappearAfter: disappearAfterControl.checked ? '1' : '0' })); }, 'share-tile'),
+      btn('✦  Make a sticker', () => { closeModal(); openStickerMaker(who, null, disappearAfterControl); }, 'share-tile')));
   openModal(content, btn('Done', closeModal, 'primary'));
 }
 
-function openStickerMaker(who, groupId = null) {
+function openStickerMaker(who, groupId = null, disappearAfterControl = null) {
+  const shouldDisappear = disappearAfterControl?.checked !== false;
   const choices = ['✨','💙','😂','🥹','🔥','🌙','🫶','💫','🎉','🌸','😍','🤍','😎','👏','💯','🥰'];
   const preview = h('div', { class: 'sticker-preview' }, '✨');
   const grid = h('div', { class: 'sticker-grid' }, choices.map((emoji) =>
@@ -358,11 +392,11 @@ function openStickerMaker(who, groupId = null) {
     h('label', {}, 'Upload your own sticker image', upload),
     btn('Send sticker', attempt(async () => {
       if (upload.files?.[0]) {
-        await api(`/api/upload?${new URLSearchParams({ purpose: 'sticker', ...(groupId ? { group: groupId } : { to: who }) })}`, { method: 'POST', file: upload.files[0] });
+        await api(`/api/upload?${new URLSearchParams({ purpose: 'sticker', ...(groupId ? { group: groupId } : { to: who }), disappearAfter: shouldDisappear ? '1' : '0' })}`, { method: 'POST', file: upload.files[0] });
       } else if (groupId) {
-        await post(`/api/groups/${groupId}/messages`, { sticker: preview.dataset.emoji || '✨' });
+        await post(`/api/groups/${groupId}/messages`, { sticker: preview.dataset.emoji || '✨', disappearAfter: shouldDisappear });
       } else {
-        await post(`/api/messages/${who}`, { sticker: preview.dataset.emoji || '✨' });
+        await post(`/api/messages/${who}`, { sticker: preview.dataset.emoji || '✨', disappearAfter: shouldDisappear });
       }
       closeModal();
     }), 'primary'));
@@ -379,7 +413,7 @@ async function renderChats(main) {
   const who = friend.username;
   const feed = h('div', { class: 'messages' });
   const typing = h('div', { class: 'typing' });
-  const viewOnce = h('input', { type: 'checkbox' });
+  const disappearAfter = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Disappear after 24 hours' });
   let lastTypingPing = 0;
 
   const input = h('textarea', {
@@ -403,7 +437,7 @@ async function renderChats(main) {
     if (!text) return;
     input.value = '';
     try {
-      await post(`/api/messages/${who}`, { text });
+      await post(`/api/messages/${who}`, { text, disappearAfter: disappearAfter.checked });
     } catch (error) {
       input.value = text; // give the words back if sending failed
       throw error;
@@ -415,14 +449,16 @@ async function renderChats(main) {
       btn('←', () => { chatWith = null; render(); }, 'quiet back', 'Back to chats'),
       avatar(friend),
       h('div', { class: 'grow' }, h('strong', { class: 'clickable', onclick: () => openProfile(who) }, friend.name)),
+      btn('◐', () => suggestChatBackground(who), 'quiet', 'Suggest a chat background (both people must agree)'),
       btn('◖', () => Calls.start(who, 'audio'), 'call-action', 'Start a voice call'),
       btn('▣', () => Calls.start(who, 'video'), 'call-action', 'Start a video call')),
     feed,
     typing,
     h('div', { class: 'composer' },
-      btn('＋', () => openShareMenu(who, viewOnce), 'attach-action', 'Open sharing options'),
-      btn('◉', (e) => toggleRecording(who, e.target), 'voice-action', 'Hold to record or tap to send a voice note'),
+      btn('＋', () => openShareMenu(who, disappearAfter), 'attach-action', 'Open sharing options'),
+      btn('◉', (e) => toggleRecording(who, e.target, disappearAfter.checked), 'voice-action', 'Hold to record or tap to send a voice note'),
       h('div', { class: 'grow' }, input),
+      h('label', { class: 'message-expiry', title: 'Checked messages disappear after 24 hours; unchecked messages are kept.' }, disappearAfter, '24h'),
       btn('Send', sendText, 'primary')));
 
   chatParts = { list, feed, typing, username: who };
@@ -431,8 +467,48 @@ async function renderChats(main) {
   // Keep anything that arrived live while the history was loading.
   const known = new Set(loaded.messages.map((m) => m.id));
   messages = [...loaded.messages, ...messages.filter((m) => !known.has(m.id))];
+  feed.style.backgroundColor = loaded.background || '';
   drawMessages(true);
+  if (loaded.backgroundRequest) showBackgroundRequest(loaded.backgroundRequest);
   markRead();
+}
+
+function suggestChatBackground(username) {
+  const selected = h('select', {}, CHAT_BACKGROUNDS.map(([name, color]) =>
+    h('option', { value: color }, name)));
+  openModal(
+    h('h2', {}, 'Suggest a chat background'),
+    h('p', { class: 'muted' }, 'The background changes for both of you only if your friend accepts.'),
+    selected,
+    btn('Send suggestion', attempt(async () => {
+      await post(`/api/chat-background/${username}`, { action: 'request', color: selected.value });
+      closeModal();
+      toast('Background suggestion sent');
+    }), 'primary'));
+}
+
+function showBackgroundRequest(request) {
+  const person = friendOf(request.from);
+  const key = `${request.from}:${request.color}`;
+  if (!person || shownBackgroundRequest === key) return;
+  shownBackgroundRequest = key;
+  const preview = h('div', { class: 'background-preview' });
+  preview.style.backgroundColor = request.color;
+  openModal(
+    h('h2', {}, 'Chat background suggestion'),
+    h('p', { class: 'muted' }, `${person.name} wants to change the background for both of you.`),
+    preview,
+    btn('Accept', attempt(async () => {
+      await post(`/api/chat-background/${request.from}`, { action: 'accept' });
+      shownBackgroundRequest = null;
+      closeModal();
+      toast('Shared background updated');
+    }), 'primary'),
+    btn('Decline', attempt(async () => {
+      await post(`/api/chat-background/${request.from}`, { action: 'decline' });
+      shownBackgroundRequest = null;
+      closeModal();
+    }), 'quiet'));
 }
 
 function drawMessages(forceBottom = false) {
@@ -493,6 +569,7 @@ function bubble(m) {
     h('div', { class: 'meta' },
       h('span', {}, Object.values(m.reactions).join(' ')),
       h('span', {}, time),
+      m.expiresAt && h('span', { title: 'This message disappears after 24 hours' }, '⏳ 24h'),
       m.edited && h('span', { class: 'edited-tag' }, 'edited'),
       mine && h('span', { title: m.read ? 'Read' : 'Sent' }, m.read ? '✓✓ Read' : '✓'),
       !m.deleted && btn('React', () => { picker.hidden = !picker.hidden; }, 'quiet'),
@@ -532,7 +609,7 @@ function markRead() {
 
 // ------------------------------------------------------------ voice notes ---
 
-async function toggleRecording(to, button) {
+async function toggleRecording(to, button, disappearAfter) {
   if (recorder) return stopRecording(true);
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
     throw new Error('Voice notes need HTTPS (or localhost) and a modern browser.');
@@ -542,7 +619,7 @@ async function toggleRecording(to, button) {
 
   const media = new MediaRecorder(audio);
   const chunks = [];
-  const session = { media, send: false };
+  const session = { media, send: false, disappearAfter };
   media.ondataavailable = (e) => chunks.push(e.data);
   media.onstop = attempt(async () => {
     clearTimeout(session.limit);
@@ -552,7 +629,7 @@ async function toggleRecording(to, button) {
     button.classList.remove('recording');
     if (!session.send) return;
     const blob = new Blob(chunks, { type: (media.mimeType || 'audio/webm').split(';')[0] });
-    await api(`/api/upload?${new URLSearchParams({ purpose: 'message', to })}`, { method: 'POST', file: blob });
+    await api(`/api/upload?${new URLSearchParams({ purpose: 'message', to, disappearAfter: session.disappearAfter ? '1' : '0' })}`, { method: 'POST', file: blob });
   });
   session.limit = setTimeout(() => stopRecording(true), 3 * 60 * 1000);
   recorder = session;
@@ -633,6 +710,7 @@ function renderFriends(main) {
 
   const section = (title, rows, emptyText) => h('div', { class: 'box' },
     h('h3', {}, title), rows.length ? rows : h('p', { class: 'muted' }, emptyText));
+  const onlineSection = section('People online', [], 'Loading people online…');
 
   main.append(h('div', { class: 'page' },
     h('div', { class: 'box' },
@@ -640,11 +718,17 @@ function renderFriends(main) {
       h('p', { class: 'muted' }, `Your username is @${state.me.username}`),
       h('p', {}, btn('Share my username', () => shareProfile(state.me.username))),
       search, results),
+    onlineSection,
     section('Friend requests', state.incoming.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'incoming' }))), 'No new requests.'),
     section('Sent', state.outgoing.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'outgoing' }))), 'Nothing waiting.'),
     section('Your friends', state.friends.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'friend' }))), 'No friends added yet.'),
     state.blocked.length ? section('Blocked', state.blocked.map((u) =>
       h('div', { class: 'row' }, h('span', { class: 'grow' }, `@${u}`), btn('Unblock', () => friendDo(u, 'unblock')))), '') : null));
+  attempt(async () => {
+    const { people } = await api('/api/users/online');
+    onlineSection.replaceWith(section('People online', people.map((person) =>
+      personRow(person, null, relationButtons(person))), 'No one online right now.'));
+  })();
 }
 
 // ----------------------------------------------------------------- nearby ---
@@ -783,17 +867,17 @@ async function renderMe(main) {
       h('p', {}),
       h('p', {}, btn('Add picture or video', () => pickFile('image/*,video/*', () => ({ purpose: 'gallery', caption: caption.value })))),
       galleryGrid(mine, true)),
-    emailBox(), installBox(), deleteBox());
+    emailBox(), installBox(), notificationBox(), deleteBox());
 }
 
 function emailBox() {
-  const email = h('input', { type: 'email', value: state.me.email, maxLength: 120, autocomplete: 'email', placeholder: 'you@gmail.com' });
+  const email = h('input', { type: 'email', required: true, value: state.me.email, maxLength: 120, autocomplete: 'email', placeholder: 'you@gmail.com' });
   const password = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Your current password' });
   return h('div', { class: 'box' },
-    h('h3', {}, 'Recovery email'),
+    h('h3', {}, 'Recovery email for password resets'),
     h('p', { class: 'muted' }, state.me.canEmail
-      ? 'Used only to send a link if you forget your password. Leave it empty to remove it.'
-      : 'Password reset emails are not switched on for this site yet, but you can save your email now.'),
+      ? 'Enter an email address you can access. Reset links for your username will be sent here.'
+      : 'Save an email address you can access here. Reset emails will work once the site email settings are configured.'),
     h('label', {}, 'Email', email),
     h('label', {}, 'Confirm with your password', password),
     btn('Save email', async () => {
@@ -820,6 +904,69 @@ function installBox() {
       : h('p', { class: 'muted' }, ios
           ? 'On iPhone or iPad: open this site in Safari, tap the Share button, then "Add to Home Screen".'
           : 'In Chrome or Edge, open the browser menu and choose "Install app" or "Add to Home screen".'));
+}
+
+async function enableNotifications() {
+  if (!('Notification' in window)) throw new Error('This browser does not support notifications.');
+  if (Notification.permission === 'denied') throw new Error('Notifications are blocked in your browser settings.');
+  const permission = await Notification.requestPermission();
+  toast(permission === 'granted' ? 'Notifications enabled' : 'Notifications were not enabled');
+  await refresh();
+}
+
+function notificationBox() {
+  const supported = 'Notification' in window;
+  const permission = supported ? Notification.permission : 'unsupported';
+  const description = !supported
+    ? 'This browser does not support notifications.'
+    : permission === 'granted'
+      ? 'You will see a private alert for new messages while Amoura is open in the background.'
+      : permission === 'denied'
+        ? 'Notifications are blocked. Change this site permission in your browser settings.'
+        : 'Allow message alerts while Amoura is open in the background.';
+  return h('div', { class: 'box' },
+    h('h3', {}, 'Notifications'),
+    h('p', { class: 'muted' }, description),
+    permission === 'default' && btn('Enable notifications', enableNotifications, 'primary'));
+}
+
+function maybePromptForNotifications() {
+  if (!('Notification' in window) || Notification.permission !== 'default') return;
+  const key = 'amoura-notification-prompt-v1';
+  try {
+    if (localStorage.getItem(key)) return;
+    localStorage.setItem(key, 'shown');
+  } catch (error) {
+    console.warn('Could not save the notification prompt preference:', error.name);
+  }
+  openModal(
+    h('h2', {}, 'Enable notifications?'),
+    h('p', { class: 'muted' }, 'Get a private alert for new messages while Amoura is open in the background. You can change this later in My profile.'),
+    btn('Enable notifications', async () => { closeModal(); await enableNotifications(); }, 'primary'),
+    btn('Not now', closeModal, 'quiet'));
+}
+
+function notifyMessage(message, groupTitle = null, target = {}) {
+  if (!document.hidden || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const sender = message.from === state.me.username ? message.to : message.from;
+  const title = groupTitle || friendOf(sender)?.name || `@${sender}`;
+  const destination = target.groupId
+    ? `/#group/${encodeURIComponent(target.groupId)}`
+    : `/#chat/${encodeURIComponent(sender)}`;
+  const options = {
+    body: 'You have a new message. Open Amoura to read it.',
+    icon: '/icons/icon-192.png',
+    tag: `amoura-${message.id}`,
+    data: { url: destination },
+  };
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.ready
+      .then((registration) => registration.showNotification(title, options))
+      .catch((error) => console.warn('Could not show a message notification:', error.name));
+  } else {
+    const notification = new Notification(title, options);
+    notification.onclick = () => { window.focus(); openChat(sender); notification.close(); };
+  }
 }
 
 function deleteBox() {
@@ -993,6 +1140,7 @@ function connect() {
 
   on('message', (m) => {
     const other = m.from === state.me.username ? m.to : m.from;
+    if (m.from !== state.me.username) notifyMessage(m);
     if (view === 'chats' && chatWith === other) {
       if (m.from === other) chatParts && (chatParts.typing.textContent = '');
       upsertMessage(m);
@@ -1007,8 +1155,28 @@ function connect() {
     refresh().catch(() => {});
   });
 
+  on('group-message', (m) => {
+    const group = (state.groups || []).find((item) => item.id === m.groupId);
+    if (m.from !== state.me.username) notifyMessage(m, group?.name, { groupId: m.groupId });
+    if (chatParts?.groupId === m.groupId) upsertMessage(m);
+    refresh().catch(() => {});
+  });
+
+  on('background-request', showBackgroundRequest);
+  on('background-changed', ({ other, color }) => {
+    if (chatParts?.username === other) chatParts.feed.style.backgroundColor = color || '';
+  });
+  on('background-declined', () => toast('Your background suggestion was declined'));
+
   on('message-update', (m) => {
     if (messages.some((x) => x.id === m.id)) upsertMessage(m);
+    refresh().catch(() => {});
+  });
+
+  on('message-expired', ({ id }) => {
+    if (!messages.some((message) => message.id === id)) return;
+    messages = messages.filter((message) => message.id !== id);
+    if (chatParts) drawMessages();
     refresh().catch(() => {});
   });
 
@@ -1047,6 +1215,16 @@ function connect() {
 
 // Invite links look like  https://yoursite/#u/username
 function followInviteLink() {
+  const chat = /^#chat\/([a-z0-9_.]{3,20})$/.exec(location.hash);
+  if (chat && state && friendOf(chat[1])) {
+    history.replaceState(null, '', location.pathname);
+    return openChat(chat[1]);
+  }
+  const group = /^#group\/([a-zA-Z0-9_-]{6,80})$/.exec(location.hash);
+  if (group && state && (state.groups || []).some((item) => item.id === group[1])) {
+    history.replaceState(null, '', location.pathname);
+    return openGroup(group[1]);
+  }
   const match = /^#u\/([a-z0-9_.]{3,20})$/.exec(location.hash);
   if (!match || !state) return;
   history.replaceState(null, '', location.pathname);
@@ -1059,8 +1237,9 @@ async function start() {
   const reset = /^#reset\/([a-f0-9]{64})$/.exec(location.hash);
   if (location.pathname === '/reset-password' && /^[a-f0-9]{64}$/.test(queryToken || '')) return renderReset(queryToken);
   if (reset) return renderReset(reset[1]);
+  if (!state) showCard(h('h1', {}, 'Amoura'), h('p', { class: 'muted' }, 'Connecting securely…'));
   try {
-    state = await api('/api/state');
+    state = await api('/api/state', { retries: 4, timeoutMs: 15000 });
   } catch (error) {
     // A TypeError means the request never reached the server: no connection.
     return error instanceof TypeError ? renderOffline() : renderWelcome();
@@ -1068,6 +1247,9 @@ async function start() {
   render();
   connect();
   followInviteLink();
+  if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) {
+    setTimeout(maybePromptForNotifications, 0);
+  }
 }
 
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state) markRead(); });
@@ -1077,7 +1259,10 @@ window.addEventListener('beforeinstallprompt', (event) => {
   event.preventDefault(); // we show our own button instead
   installPrompt = event;
 });
-window.addEventListener('appinstalled', () => { installPrompt = null; });
+window.addEventListener('appinstalled', () => {
+  installPrompt = null;
+  maybePromptForNotifications();
+});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 Calls.init({ api, clientId, toast, nameOf: (u) => friendOf(u)?.name || `@${u}` });
@@ -1137,16 +1322,19 @@ async function renderGroupChat(main, id) {
   const section = h('section', { class: 'group-chat' });
   const feed = h('div', { class: 'messages group-messages' });
   const input = h('textarea', { placeholder: `Message ${group.name}…`, maxLength: 4000 });
+  const disappearAfter = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Disappear after 24 hours' });
   const send = attempt(async () => {
     const text = input.value.trim(); if (!text) return;
     input.value = '';
-    await post(`/api/groups/${id}/messages`, { text });
+    await post(`/api/groups/${id}/messages`, { text, disappearAfter: disappearAfter.checked });
   });
   section.append(h('header', {}, btn('←', () => { groupWith = null; render(); }, 'quiet'),
     h('div', { class: 'community-symbol small' }, group.kind === 'community' ? '✧' : '◈'),
     h('div', { class: 'grow' }, h('strong', {}, group.name), h('small', {}, `${group.members} members`)),
-    btn('＋ Sticker', () => openStickerMaker(null, id), 'quiet')),
-    feed, h('div', { class: 'composer' }, input, btn('Send', send, 'primary')));
+    btn('＋ Sticker', () => openStickerMaker(null, id, disappearAfter), 'quiet')),
+    feed, h('div', { class: 'composer' }, input,
+      h('label', { class: 'message-expiry', title: 'Checked messages disappear after 24 hours; unchecked messages are kept.' }, disappearAfter, '24h'),
+      btn('Send', send, 'primary')));
   main.append(section);
   chatParts = { feed, username: null, groupId: id };
   const loaded = await api(`/api/groups/${id}/messages`);
