@@ -18,6 +18,7 @@ const emptyDatabase = () => ({
   users: {},    // username -> user
   sessions: {}, // hashed token -> { username, expires }
   messages: [], // every chat message
+  groups: {},   // group chats and communities
   stories: [],  // 24-hour "moments"
   files: {},    // fileId -> { owner, type, purpose }
   resets: {},   // hashed password-reset token -> { username, expires }

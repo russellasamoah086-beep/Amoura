@@ -22,7 +22,7 @@ const SESSION_DAYS = 30;
 const DAY = 24 * 60 * 60 * 1000;
 const LOCATION_LIFETIME = 60 * 60 * 1000; // a shared location fades after 1 hour
 const MB = 1024 * 1024;
-const UPLOAD_LIMITS = { avatar: 5 * MB, gallery: 40 * MB, story: 40 * MB, message: 40 * MB };
+const UPLOAD_LIMITS = { avatar: 5 * MB, gallery: 40 * MB, story: 40 * MB, message: 40 * MB, sticker: 12 * MB };
 const STORAGE_PER_USER = 500 * MB;
 const REACTIONS = ['❤️', '😂', '😮', '😢', '👍', '🔥'];
 const REPORT_REASONS = [
@@ -331,6 +331,9 @@ function publicMessage(m) {
     opened: Boolean(m.opened),
     card: !m.deleted && m.card && findUser(m.card) ? card(findUser(m.card)) : null,
     reactions: m.reactions,
+    sticker: m.sticker || null,
+    groupId: m.groupId || null,
+    edited: Boolean(m.edited),
     deleted: Boolean(m.deleted),
   };
 }
@@ -442,11 +445,44 @@ function myMessage(me, id) {
   return m;
 }
 
+
+function groupFor(me, id) {
+  const group = db.groups[id];
+  if (!group || !group.members.includes(me.username)) fail(404, 'Group not found.');
+  return group;
+}
+
+function publicGroup(group) {
+  return {
+    id: group.id, name: group.name, description: group.description,
+    kind: group.kind, owner: group.owner, members: group.members.length,
+    role: group.members.includes(group.owner) ? 'member' : 'member',
+    createdAt: group.createdAt,
+    last: db.messages.filter((m) => m.groupId === group.id).slice(-1)[0]
+      ? publicMessage(db.messages.filter((m) => m.groupId === group.id).slice(-1)[0]) : null,
+  };
+}
+
+function addGroupMessage(me, group, extra) {
+  const message = {
+    id: newId(), from: me.username, to: null, groupId: group.id, at: Date.now(),
+    text: '', file: null, type: null, voice: false, card: null,
+    viewOnce: false, opened: false, read: false, deleted: false, reactions: {},
+    ...extra,
+  };
+  db.messages.push(message);
+  save();
+  const view = publicMessage(message);
+  for (const member of group.members) emit(member, 'group-message', view);
+  return view;
+}
+
 function messageChanged(m) {
   save();
   const view = publicMessage(m);
   emit(m.from, 'message-update', view);
-  emit(m.to, 'message-update', view);
+  if (m.groupId && db.groups[m.groupId]) db.groups[m.groupId].members.forEach((name) => emit(name, 'message-update', view));
+  else emit(m.to, 'message-update', view);
 }
 
 // ----------------------------------------------------------------- nearby ---
@@ -571,10 +607,29 @@ async function handleUpload(req, me, query) {
   } else if (purpose === 'story') {
     if (kind === 'audio') fail(415, 'Add a picture or a video.');
     db.stories.push({ id: newId(), owner: me.username, file: keep(), caption, at: Date.now() });
+  } else if (purpose === 'sticker') {
+    if (kind !== 'image') fail(415, 'A sticker must be an image.');
+    const to = query.get('to');
+    const groupId = query.get('group');
+    const file = keep();
+    if (groupId) {
+      const group = groupFor(me, groupId);
+      addGroupMessage(me, group, { file, type, sticker: true });
+    } else {
+      const friend = requireFriend(me, to);
+      addMessage(me, friend, { file, type, sticker: true });
+    }
+    return {};
   } else {
-    const friend = requireFriend(me, query.get('to'));
+    const groupId = query.get('group');
     const viewOnce = query.get('viewOnce') === '1' && kind !== 'audio';
-    addMessage(me, friend, { file: keep(), type, voice: kind === 'audio', viewOnce });
+    if (groupId) {
+      const group = groupFor(me, groupId);
+      addGroupMessage(me, group, { file: keep(), type, voice: kind === 'audio', viewOnce });
+    } else {
+      const friend = requireFriend(me, query.get('to'));
+      addMessage(me, friend, { file: keep(), type, voice: kind === 'audio', viewOnce });
+    }
     return {};
   }
 
@@ -589,9 +644,9 @@ function canSeeFile(me, id) {
   const file = db.files[id];
   const owner = findUser(file.owner);
   if (!owner) return false;
-  if (file.purpose === 'message') {
+  if (file.purpose === 'message' || file.purpose === 'sticker') {
     return db.messages.some((m) => m.file === id && !m.viewOnce && !m.deleted
-      && (m.from === me.username || m.to === me.username));
+      && (m.from === me.username || m.to === me.username || (m.groupId && db.groups[m.groupId]?.members.includes(me.username))));
   }
   if (owner === me) return true;
   if (isBlocked(me, owner)) return false;
@@ -889,7 +944,13 @@ async function handleApi(req, res, url) {
 
   if (method === 'GET') {
     if (first === 'events') return openStream(req, res, me, cleanText(url.searchParams.get('client'), 64) || newId());
-    if (first === 'state') return sendJson(res, 200, appState(me));
+    if (first === 'state') return sendJson(res, 200, { ...appState(me), groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map(publicGroup) });
+    if (first === 'groups' && !second) return sendJson(res, 200, { groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map(publicGroup) });
+    if (first === 'groups' && second === 'discover') return sendJson(res, 200, { groups: Object.values(db.groups).filter((g) => g.kind === 'community' && !g.members.includes(me.username)).slice(0, 100).map(publicGroup) });
+    if (first === 'groups' && second && third === 'messages') {
+      const group = groupFor(me, second);
+      return sendJson(res, 200, { messages: db.messages.filter((m) => m.groupId === group.id).slice(-300).map(publicMessage), group: publicGroup(group) });
+    }
     if (first === 'ice') return sendJson(res, 200, { iceServers: await iceServers() });
     if (first === 'admin') {
       requireAdmin(me);
@@ -935,6 +996,60 @@ async function handleApi(req, res, url) {
   }
 
   const body = await readJson(req);
+
+
+  if (method === 'POST' && first === 'groups' && !second) {
+    rateLimit(`group:${me.username}`, 12, 60 * 60 * 1000);
+    const name = cleanText(body.name, 48);
+    const description = cleanText(body.description, 240);
+    const kind = body.kind === 'community' ? 'community' : 'group';
+    if (name.length < 2) fail(400, 'Give your group a name.');
+    const members = [me.username];
+    for (const username of Array.isArray(body.members) ? body.members.slice(0, 40) : []) {
+      if (typeof username !== 'string' || username === me.username || members.includes(username)) continue;
+      const user = requireFriend(me, username);
+      members.push(user.username);
+    }
+    const group = { id: newId(), name, description, kind, owner: me.username, members, createdAt: Date.now() };
+    db.groups[group.id] = group;
+    save();
+    for (const username of members) emit(username, 'refresh');
+    return sendJson(res, 200, { group: publicGroup(group) });
+  }
+
+  if (method === 'POST' && first === 'groups' && second && third === 'messages') {
+    const group = groupFor(me, second);
+    rateLimit(`message:${me.username}`, 120, 60 * 1000);
+    const text = cleanText(body.text, 4000);
+    const sticker = cleanText(body.sticker, 40);
+    if (!text && !sticker) fail(400, 'Write a message or choose a sticker.');
+    return sendJson(res, 200, addGroupMessage(me, group, { text, sticker: sticker || null }));
+  }
+
+  if (method === 'POST' && first === 'groups' && second && third === 'join') {
+    const group = db.groups[second];
+    if (!group) fail(404, 'Group not found.');
+    if (!group.members.includes(me.username)) {
+      if (group.kind !== 'community') fail(403, 'This group is invite-only.');
+      if (group.members.length >= 500) fail(409, 'This community is full.');
+      group.members.push(me.username);
+      save();
+      for (const username of group.members) emit(username, 'refresh');
+    }
+    return sendJson(res, 200, { group: publicGroup(group) });
+  }
+
+  if (method === 'PUT' && first === 'message' && second) {
+    const m = myMessage(me, second);
+    if (m.from !== me.username || m.deleted || m.viewOnce || m.file || m.sticker) fail(403, 'Only your own text messages can be edited.');
+    if (Date.now() - m.at > 15 * 60 * 1000) fail(409, 'Messages can only be edited for 15 minutes.');
+    const text = cleanText(body.text, 4000);
+    if (!text) fail(400, 'A message cannot be empty.');
+    m.text = text;
+    m.edited = true;
+    messageChanged(m);
+    return sendJson(res, 200, { message: publicMessage(m) });
+  }
 
   if (method === 'POST' && first === 'reports') {
     rateLimit(`report:${me.username}`, 10, 60 * 60 * 1000);
@@ -1044,8 +1159,9 @@ async function handleApi(req, res, url) {
       if (person === me || person === friend || !isBlocked(friend, person)) recommended = person.username;
       else fail(409, 'That profile cannot be shared with them.');
     }
-    if (!text && !recommended) fail(400, 'Write something first.');
-    return sendJson(res, 200, addMessage(me, friend, { text, card: recommended }));
+    const sticker = cleanText(body.sticker, 40);
+    if (!text && !recommended && !sticker) fail(400, 'Write something first.');
+    return sendJson(res, 200, addMessage(me, friend, { text, card: recommended, sticker: sticker || null }));
   }
 
   if (method === 'POST' && first === 'read' && second) {
@@ -1063,7 +1179,8 @@ async function handleApi(req, res, url) {
 
   if (method === 'POST' && first === 'message' && third === 'react') {
     const m = myMessage(me, second);
-    requireFriend(me, m.from === me.username ? m.to : m.from);
+    if (m.groupId) groupFor(me, m.groupId);
+    else requireFriend(me, m.from === me.username ? m.to : m.from);
     if (!REACTIONS.includes(body.emoji) || m.deleted) fail(400, 'Cannot react to that.');
     if (m.reactions[me.username] === body.emoji) delete m.reactions[me.username];
     else m.reactions[me.username] = body.emoji;

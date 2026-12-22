@@ -7,7 +7,8 @@ const clientId = Array.from(crypto.getRandomValues(new Uint8Array(12)), (n) => n
 
 let state = null;      // what the server last told us about "me"
 let view = 'chats';    // chats | friends | nearby | moments | me | profile
-let chatWith = null;   // username of the open conversation
+let chatWith = null;
+let groupWith = null;   // username of the open conversation
 let profileName = null;
 let messages = [];     // messages of the open conversation
 let stream = null;     // live event stream
@@ -233,6 +234,7 @@ function signedOut() {
   state = null;
   drafts = {};
   chatWith = null;
+  groupWith = null;
   chatParts = null;
   view = 'chats';
   renderWelcome();
@@ -253,6 +255,7 @@ function render() {
     h('nav', {},
       h('div', { class: 'brand' }, 'Amoura'),
       tab('chats', 'Chats', unread),
+      tab('groups', 'Groups & communities', (state.groups || []).length),
       tab('friends', 'Friends', state.incoming.length),
       tab('nearby', 'Nearby'),
       tab('moments', 'Moments'),
@@ -261,7 +264,7 @@ function render() {
     main));
 
   chatParts = null;
-  const views = { chats: renderChats, friends: renderFriends, nearby: renderNearby, moments: renderMoments, me: renderMe, profile: renderProfile, admin: renderAdmin };
+  const views = { chats: renderChats, groups: renderGroups, friends: renderFriends, nearby: renderNearby, moments: renderMoments, me: renderMe, profile: renderProfile, admin: renderAdmin };
   attempt(views[view])(main);
 }
 
@@ -274,6 +277,7 @@ async function refresh() {
   state = fresh;
 
   if (chatWith && !friendOf(chatWith)) chatWith = null;
+  if (view === 'groups' && groupWith && chatParts) { return updateGroupChat(); }
   if (view === 'chats' && chatWith && chatParts) {
     chatParts.list.replaceChildren(...chatListRows());
     return updateBadges();
@@ -287,9 +291,9 @@ async function refresh() {
 }
 
 function updateBadges() {
-  const counts = [state.friends.reduce((sum, f) => sum + f.unread, 0), state.incoming.length];
+  const counts = [state.friends.reduce((sum, f) => sum + f.unread, 0), (state.groups || []).length, state.incoming.length];
   document.querySelectorAll('nav button').forEach((button, index) => {
-    if (index > 1) return;
+    if (index > 2) return;
     button.querySelector('.badge')?.remove();
     if (counts[index]) button.append(h('span', { class: 'badge' }, String(counts[index])));
   });
@@ -325,6 +329,40 @@ function openChat(username) {
   chatWith = username;
   messages = [];
   render();
+}
+
+function openShareMenu(who, viewOnceControl) {
+  const once = h('input', { type: 'checkbox' });
+  const content = h('div', { class: 'share-sheet' },
+    h('h3', {}, 'Share something'),
+    h('p', { class: 'muted' }, 'Choose a moment to send.'),
+    h('label', { class: 'once-toggle' }, once, h('span', {}, 'View once', h('small', {}, 'Opens one time, then disappears'))),
+    h('div', { class: 'share-grid' },
+      btn('▧  Photo or video', () => { closeModal(); pickFile('image/*,video/*', () => ({ purpose: 'message', to: who, viewOnce: once.checked ? '1' : '0' })); }, 'share-tile'),
+      btn('✦  Make a sticker', () => { closeModal(); openStickerMaker(who); }, 'share-tile')));
+  openModal(content, btn('Done', closeModal, 'primary'));
+}
+
+function openStickerMaker(who, groupId = null) {
+  const choices = ['✨','💙','😂','🥹','🔥','🌙','🫶','💫','🎉','🌸','😍','🤍','😎','👏','💯','🥰'];
+  const preview = h('div', { class: 'sticker-preview' }, '✨');
+  const grid = h('div', { class: 'sticker-grid' }, choices.map((emoji) =>
+    btn(emoji, () => { preview.textContent = emoji; preview.dataset.emoji = emoji; }, 'sticker-choice')));
+  const upload = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif' });
+  openModal(h('h2', {}, 'Sticker studio'),
+    h('p', { class: 'muted' }, 'Pick a signature sticker or turn your own image into one.'),
+    preview, grid,
+    h('label', {}, 'Upload your own sticker image', upload),
+    btn('Send sticker', attempt(async () => {
+      if (upload.files?.[0]) {
+        await api(`/api/upload?${new URLSearchParams({ purpose: 'sticker', ...(groupId ? { group: groupId } : { to: who }) })}`, { method: 'POST', file: upload.files[0] });
+      } else if (groupId) {
+        await post(`/api/groups/${groupId}/messages`, { sticker: preview.dataset.emoji || '✨' });
+      } else {
+        await post(`/api/messages/${who}`, { sticker: preview.dataset.emoji || '✨' });
+      }
+      closeModal();
+    }), 'primary'));
 }
 
 async function renderChats(main) {
@@ -374,14 +412,13 @@ async function renderChats(main) {
       btn('←', () => { chatWith = null; render(); }, 'quiet back', 'Back to chats'),
       avatar(friend),
       h('div', { class: 'grow' }, h('strong', { class: 'clickable', onclick: () => openProfile(who) }, friend.name)),
-      btn('📞', () => Calls.start(who, 'audio'), '', 'Voice call'),
-      btn('🎥', () => Calls.start(who, 'video'), '', 'Video call')),
+      btn('◖', () => Calls.start(who, 'audio'), 'call-action', 'Start a voice call'),
+      btn('▣', () => Calls.start(who, 'video'), 'call-action', 'Start a video call')),
     feed,
     typing,
     h('div', { class: 'composer' },
-      btn('📎', () => pickFile('image/*,video/*', () => ({ purpose: 'message', to: who, viewOnce: viewOnce.checked ? '1' : '0' })), '', 'Send a photo or video'),
-      h('label', { class: 'check', title: 'The next photo or video can be opened one time' }, viewOnce, '1×'),
-      btn('🎤', (e) => toggleRecording(who, e.target), '', 'Record a voice note'),
+      btn('＋', () => openShareMenu(who, viewOnce), 'attach-action', 'Open sharing options'),
+      btn('◉', (e) => toggleRecording(who, e.target), 'voice-action', 'Hold to record or tap to send a voice note'),
       h('div', { class: 'grow' }, input),
       btn('Send', sendText, 'primary')));
 
@@ -436,6 +473,8 @@ function bubble(m) {
   } else if (m.media) {
     content.push(mediaElement(m.media.url, m.media.type));
   }
+  if (m.sticker && m.media) content.push(h('img', { class: 'sticker-message', src: m.media.url, alt: 'Sticker' }));
+  else if (m.sticker) content.push(h('div', { class: 'emoji-sticker' }, m.sticker));
   if (m.text) content.push(h('div', { class: 'text' }, m.text));
   if (m.card) {
     content.push(personRow(m.card,
@@ -451,11 +490,23 @@ function bubble(m) {
     h('div', { class: 'meta' },
       h('span', {}, Object.values(m.reactions).join(' ')),
       h('span', {}, time),
+      m.edited && h('span', { class: 'edited-tag' }, 'edited'),
       mine && h('span', { title: m.read ? 'Read' : 'Sent' }, m.read ? '✓✓ Read' : '✓'),
       !m.deleted && btn('React', () => { picker.hidden = !picker.hidden; }, 'quiet'),
       !mine && !m.deleted && btn('Report', () => reportDialog(m.from, m.id), 'quiet'),
+      mine && !m.deleted && !m.media && !m.sticker && btn('Edit', () => editMessage(m), 'quiet'),
       mine && !m.deleted && btn('Unsend', () => api(`/api/message/${m.id}`, { method: 'DELETE' }), 'quiet')),
     picker);
+}
+
+function editMessage(message) {
+  const field = h('textarea', { value: message.text, maxLength: 4000 });
+  openModal(h('h2', {}, 'Edit message'), field,
+    btn('Cancel', closeModal, 'quiet'),
+    btn('Save changes', attempt(async () => {
+      await api(`/api/message/${message.id}`, { method: 'PUT', body: JSON.stringify({ text: field.value }) });
+      closeModal();
+    }), 'primary'));
 }
 
 async function openOnce(id) {
@@ -1026,3 +1077,84 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
 
 Calls.init({ api, clientId, toast, nameOf: (u) => friendOf(u)?.name || `@${u}` });
 start();
+function openGroup(id) { view = 'groups'; groupWith = id; chatWith = null; render(); }
+
+async function renderGroups(main) {
+  const groups = state.groups || [];
+  const top = h('div', { class: 'groups-heading' },
+    h('div', {}, h('h1', {}, 'Your circles'), h('p', { class: 'muted' }, 'Private groups and open communities, all in one place.')),
+    btn('＋ Create', () => createGroup('group'), 'primary'),
+    btn('✧ Community', () => createGroup('community')),
+    btn('Explore', () => exploreCommunities(), 'quiet'));
+  const grid = h('div', { class: 'community-grid' },
+    ...groups.map((g) => h('button', { class: 'community-card', onclick: () => openGroup(g.id) },
+      h('div', { class: 'community-symbol' }, g.kind === 'community' ? '✧' : '◈'),
+      h('strong', {}, g.name),
+      h('span', {}, `${g.members} members · ${g.kind === 'community' ? 'Community' : 'Group'}`),
+      h('small', {}, g.description || 'A space to connect.'))));
+  main.append(h('section', { class: 'page groups-page' }, top,
+    groups.length ? grid : h('div', { class: 'empty-community' }, h('div', {}, '◈'), h('h2', {}, 'Your next circle starts here'), h('p', {}, 'Create a close friends group or start a community around something you love.'))));
+  if (groupWith) await renderGroupChat(main, groupWith);
+}
+
+async function exploreCommunities() {
+  const result = await api('/api/groups/discover');
+  const list = h('div', { class: 'discover-list' }, ...(result.groups.length ? result.groups.map((g) =>
+    h('div', { class: 'discover-row' },
+      h('div', { class: 'community-symbol small' }, '✧'),
+      h('div', { class: 'grow' }, h('strong', {}, g.name), h('small', {}, `${g.members} members · ${g.description || 'Open community'}`)),
+      btn('Join', attempt(async () => { await post(`/api/groups/${g.id}/join`, {}); closeModal(); await refresh(); }), 'primary')))
+    : [h('p', { class: 'empty' }, 'No public communities yet. Start one and invite people in.')]));
+  openModal(h('h2', {}, 'Discover communities'), h('p', { class: 'muted' }, 'Find your people around shared interests.'), list);
+}
+
+function createGroup(kind) {
+  const name = h('input', { placeholder: kind === 'community' ? 'Community name' : 'Group name', maxLength: 48, required: true });
+  const description = h('textarea', { placeholder: 'What brings everyone together?', maxLength: 240 });
+  const members = h('div', { class: 'member-select' }, ...state.friends.map((f) => {
+    const check = h('input', { type: 'checkbox', value: f.username });
+    return h('label', {}, check, avatar(f), h('span', {}, f.name));
+  }));
+  openModal(h('h2', {}, kind === 'community' ? 'Create a community' : 'Create a group'),
+    h('p', { class: 'muted' }, kind === 'community' ? 'Build a home for people who share an interest.' : 'Bring your people into one private space.'),
+    h('label', {}, 'Name', name), h('label', {}, 'Description', description),
+    h('h3', {}, 'Invite friends'), members,
+    btn('Create space', attempt(async () => {
+      const selected = [...members.querySelectorAll('input:checked')].map((x) => x.value);
+      const result = await post('/api/groups', { name: name.value, description: description.value, kind, members: selected });
+      closeModal(); await refresh(); openGroup(result.group.id);
+    }), 'primary'));
+}
+
+async function renderGroupChat(main, id) {
+  const group = (state.groups || []).find((g) => g.id === id);
+  if (!group) return;
+  const section = h('section', { class: 'group-chat' });
+  const feed = h('div', { class: 'messages group-messages' });
+  const input = h('textarea', { placeholder: `Message ${group.name}…`, maxLength: 4000 });
+  const send = attempt(async () => {
+    const text = input.value.trim(); if (!text) return;
+    input.value = '';
+    await post(`/api/groups/${id}/messages`, { text });
+  });
+  section.append(h('header', {}, btn('←', () => { groupWith = null; render(); }, 'quiet'),
+    h('div', { class: 'community-symbol small' }, group.kind === 'community' ? '✧' : '◈'),
+    h('div', { class: 'grow' }, h('strong', {}, group.name), h('small', {}, `${group.members} members`)),
+    btn('＋ Sticker', () => openStickerMaker(null, id), 'quiet')),
+    feed, h('div', { class: 'composer' }, input, btn('Send', send, 'primary')));
+  main.append(section);
+  chatParts = { feed, username: null, groupId: id };
+  const loaded = await api(`/api/groups/${id}/messages`);
+  if (chatParts?.groupId !== id) return;
+  messages = loaded.messages;
+  drawMessages(true);
+}
+
+async function updateGroupChat() {
+  if (!chatParts?.groupId) return;
+  const id = chatParts.groupId;
+  const data = await api(`/api/groups/${id}/messages`);
+  if (chatParts?.groupId === id) { messages = data.messages; drawMessages(); }
+}
+
+

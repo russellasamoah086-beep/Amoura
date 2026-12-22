@@ -39,9 +39,14 @@ const Calls = (() => {
     row.append(...buttons);
     box.append(heading, note);
 
+    const stage = document.createElement('div');
+    stage.className = withVideo ? 'stage' : 'stage audio-only';
+    if (!withVideo) {
+      const orb = document.createElement('div'); orb.className = 'call-orb'; orb.setAttribute('aria-hidden','true');
+      const mark = document.createElement('span'); mark.textContent = (title.trim()[0] || 'A').toUpperCase(); orb.append(mark); stage.append(orb);
+    }
     if (call.local) {
-      const stage = document.createElement('div');
-      stage.className = withVideo ? 'stage' : 'stage audio-only';
+      if (withVideo) {
       for (const [name, stream] of [['remote', call.remote], ['local', call.local]]) {
         const video = document.createElement('video');
         video.className = name;
@@ -52,7 +57,8 @@ const Calls = (() => {
         stage.append(video);
       }
       box.append(stage);
-    }
+      }
+    } else if (!withVideo) { box.append(stage); }
     box.append(row);
     layer().replaceChildren(box);
     layer().hidden = false;
