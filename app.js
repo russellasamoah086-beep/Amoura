@@ -17,6 +17,7 @@ let recorder = null;   // active voice-note recording
 let shownOnce = null;  // temporary URL of a view-once picture
 let drafts = {};       // unsaved edits on "My profile", kept across redraws
 let installPrompt = null; // the browser's "install this app" offer, when it makes one
+let pushReady = false;
 const CHAT_BACKGROUNDS = [
   ['Forest', '#173a2f'], ['Ocean', '#203c62'], ['Plum', '#512e4a'],
   ['Amber', '#51402a'], ['Slate', '#37424b'],
@@ -34,8 +35,46 @@ function h(tag, props = {}, ...children) {
     else if (key in node) node[key] = value;
     else node.setAttribute(key, value);
   }
+
+  function vibrationEnabled() {
+    try { return localStorage.getItem('amoura-vibrate') !== 'off'; } catch { return true; }
+  }
   node.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
   return node;
+}
+
+function passwordField(props = {}) {
+  const input = h('input', { ...props, type: 'password' });
+  const toggle = h('button', {
+    type: 'button', class: 'password-toggle',
+    'aria-label': 'Show password', title: 'Show password',
+  }, 'Show');
+  toggle.addEventListener('click', () => {
+    const showing = input.type === 'text';
+    input.type = showing ? 'password' : 'text';
+    toggle.textContent = showing ? 'Show' : 'Hide';
+    toggle.setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
+    toggle.title = showing ? 'Show password' : 'Hide password';
+  });
+  const field = h('div', { class: 'password-field' }, input, toggle);
+  Object.defineProperty(field, 'value', {
+    get: () => input.value,
+    set: (value) => { input.value = value; },
+  });
+  return field;
+}
+
+function applyViewportFit() {
+  const viewport = window.visualViewport;
+  const height = viewport ? viewport.height : window.innerHeight;
+  document.documentElement.style.setProperty('--app-height', `${Math.round(height)}px`);
+}
+
+applyViewportFit();
+window.addEventListener('resize', applyViewportFit);
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', applyViewportFit);
+  window.visualViewport.addEventListener('scroll', applyViewportFit);
 }
 
 async function api(url, { method = 'GET', body, file, retries = 0, timeoutMs = 0 } = {}) {
@@ -171,6 +210,40 @@ const friendDo = async (username, action) => {
   await refresh();
 };
 
+async function toggleImportant(username) {
+  await post(`/api/friends/${username}`, { action: 'important' });
+  await refresh();
+}
+
+async function restorePushSubscription() {
+  if (!state?.me.pushEnabled || !('serviceWorker' in navigator) || !('PushManager' in window)
+    || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const registration = await navigator.serviceWorker.ready;
+  const subscription = await registration.pushManager.getSubscription();
+  pushReady = Boolean(subscription);
+  if (subscription) {
+    await post('/api/push-subscription', { action: 'subscribe', subscription: subscription.toJSON() });
+  }
+  if (view === 'me') render();
+}
+
+async function removePushSubscription() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  const registration = await navigator.serviceWorker.ready;
+  const subscription = await registration.pushManager.getSubscription();
+  if (subscription) {
+    await post('/api/push-subscription', { action: 'unsubscribe', endpoint: subscription.endpoint });
+    await subscription.unsubscribe();
+  }
+  pushReady = false;
+}
+
+function importantButton(person) {
+  const important = Boolean(person.important);
+  return btn(important ? '★' : '☆', () => toggleImportant(person.username), 'quiet priority-star',
+    important ? 'Remove from important friends' : 'Mark as an important friend');
+}
+
 // ---------------------------------------------------------------- sign in ---
 
 function showCard(...content) {
@@ -183,8 +256,8 @@ function renderWelcome(mode = 'signin') {
   const username = h('input', { name: 'username', required: true, maxLength: 20, autocomplete: 'username' });
   const name = h('input', { name: 'name', maxLength: 40 });
   const email = h('input', { name: 'email', type: 'email', required: joining, maxLength: 120, autocomplete: 'email', placeholder: 'you@gmail.com' });
-  const password = h('input', {
-    type: 'password', required: true, minLength: joining ? 8 : 1,
+  const password = passwordField({
+    required: true, minLength: joining ? 8 : 1,
     autocomplete: joining ? 'new-password' : 'current-password',
   });
   const adult = h('input', { type: 'checkbox', required: joining });
@@ -221,21 +294,51 @@ function renderForgot() {
     onsubmit: attempt(async (event) => {
       event.preventDefault();
       const { message } = await post('/api/forgot-password', { username: username.value });
-      form.replaceChildren(h('p', {}, message), btn('Back to sign in', () => renderWelcome(), 'primary'));
+      const normalizedUsername = username.value.trim().toLowerCase().replace(/^@/, '');
+      history.pushState(null, '', `/reset-password?username=${encodeURIComponent(normalizedUsername)}`);
+      renderResetCode(normalizedUsername, message);
     }),
   },
     h('label', {}, 'Your username', username),
-    h('button', { type: 'submit', class: 'primary' }, 'Email me a reset link'));
+    h('button', { type: 'submit', class: 'primary' }, 'Email me a reset code'));
   showCard(
     h('h1', {}, 'Reset password'),
-    h('p', { class: 'muted' }, 'We will send a link to the recovery email saved on your profile.'),
+    h('p', { class: 'muted' }, 'We will send a six-digit code to the recovery email saved on your profile.'),
     form,
     btn('Back to sign in', () => renderWelcome(), 'quiet'));
 }
 
+function renderResetCode(username, message = '') {
+  const code = h('input', {
+    required: true, inputMode: 'numeric', pattern: '[0-9]{6}', maxLength: 6,
+    autocomplete: 'one-time-code', placeholder: '6-digit code',
+  });
+  const password = passwordField({ required: true, minLength: 8, autocomplete: 'new-password' });
+  const confirm = passwordField({ required: true, minLength: 8, autocomplete: 'new-password' });
+  const form = h('form', {
+    onsubmit: attempt(async (event) => {
+      event.preventDefault();
+      if (password.value !== confirm.value) throw new Error('Passwords do not match.');
+      await post('/api/reset-code', { username, code: code.value, password: password.value });
+      history.replaceState(null, '', '/');
+      renderWelcome();
+      toast('Password reset. Sign in with your new password.');
+    }),
+  },
+    h('label', {}, 'Six-digit code from your email', code),
+    h('label', {}, 'New password (at least 8 characters)', password),
+    h('label', {}, 'Confirm new password', confirm),
+    h('button', { type: 'submit', class: 'primary' }, 'Reset password'));
+  showCard(
+    h('h1', {}, 'Verify and reset password'),
+    h('p', { class: 'muted' }, message || `Enter the six-digit code sent to the recovery email for @${username}. It expires in one hour.`),
+    form,
+    btn('Back to sign in', () => { history.replaceState(null, '', '/'); renderWelcome(); }, 'quiet'));
+}
+
 function renderReset(token) {
-  const password = h('input', { type: 'password', required: true, minLength: 8, autocomplete: 'new-password' });
-  const confirm = h('input', { type: 'password', required: true, minLength: 8, autocomplete: 'new-password' });
+  const password = passwordField({ required: true, minLength: 8, autocomplete: 'new-password' });
+  const confirm = passwordField({ required: true, minLength: 8, autocomplete: 'new-password' });
   const form = h('form', {
     onsubmit: attempt(async (event) => {
       event.preventDefault();
@@ -353,9 +456,10 @@ function chatListRows() {
     return [h('p', { class: 'empty' }, 'No chats yet. Find people under Friends, or send them your username.')];
   }
   return [...state.friends]
-    .sort((a, b) => (b.last?.at || 0) - (a.last?.at || 0))
-    .map((f) => personRow(f, preview(f.last),
-      f.unread ? [h('span', { class: 'badge' }, String(f.unread))] : [],
+    .sort((a, b) => Number(Boolean(b.important)) - Number(Boolean(a.important))
+      || (b.last?.at || 0) - (a.last?.at || 0))
+    .map((f) => personRow(f, `${f.important ? '★ Important · ' : ''}${preview(f.last)}`,
+      [importantButton(f), ...(f.unread ? [h('span', { class: 'badge' }, String(f.unread))] : [])],
       () => openChat(f.username)));
 }
 
@@ -721,7 +825,11 @@ function renderFriends(main) {
     onlineSection,
     section('Friend requests', state.incoming.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'incoming' }))), 'No new requests.'),
     section('Sent', state.outgoing.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'outgoing' }))), 'Nothing waiting.'),
-    section('Your friends', state.friends.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'friend' }))), 'No friends added yet.'),
+    section('Important friends', state.friends.filter((p) => p.important)
+      .map((p) => personRow(p, 'Priority messages', [importantButton(p), ...relationButtons({ ...p, relationship: 'friend' })])),
+    'Mark friends important to move their chats to the top and prioritize alerts.'),
+    section('Your friends', state.friends.map((p) => personRow(p, null,
+      [importantButton(p), ...relationButtons({ ...p, relationship: 'friend' })])), 'No friends added yet.'),
     state.blocked.length ? section('Blocked', state.blocked.map((u) =>
       h('div', { class: 'row' }, h('span', { class: 'grow' }, `@${u}`), btn('Unblock', () => friendDo(u, 'unblock')))), '') : null));
   attempt(async () => {
@@ -848,7 +956,12 @@ async function renderMe(main) {
         h('div', { class: 'row' },
           btn('Change profile picture', () => pickFile('image/*', () => ({ purpose: 'avatar' }))),
           btn('Share my username', () => shareProfile(state.me.username)),
-          btn('Sign out', async () => { Calls.hangUp(); await post('/api/logout'); signedOut(); })))),
+          btn('Sign out', async () => {
+            Calls.hangUp();
+            await removePushSubscription();
+            await post('/api/logout');
+            signedOut();
+          })))),
     h('div', { class: 'box' },
       h('h3', {}, 'About me'),
       h('label', {}, 'Display name', name),
@@ -867,12 +980,12 @@ async function renderMe(main) {
       h('p', {}),
       h('p', {}, btn('Add picture or video', () => pickFile('image/*,video/*', () => ({ purpose: 'gallery', caption: caption.value })))),
       galleryGrid(mine, true)),
-    emailBox(), installBox(), notificationBox(), deleteBox());
+    emailBox(), installBox(), notificationBox(), deviceAccessBox(), deleteBox());
 }
 
 function emailBox() {
   const email = h('input', { type: 'email', required: true, value: state.me.email, maxLength: 120, autocomplete: 'email', placeholder: 'you@gmail.com' });
-  const password = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Your current password' });
+  const password = passwordField({ autocomplete: 'current-password', placeholder: 'Your current password' });
   return h('div', { class: 'box' },
     h('h3', {}, 'Recovery email for password resets'),
     h('p', { class: 'muted' }, state.me.canEmail
@@ -910,24 +1023,81 @@ async function enableNotifications() {
   if (!('Notification' in window)) throw new Error('This browser does not support notifications.');
   if (Notification.permission === 'denied') throw new Error('Notifications are blocked in your browser settings.');
   const permission = await Notification.requestPermission();
-  toast(permission === 'granted' ? 'Notifications enabled' : 'Notifications were not enabled');
+  if (permission !== 'granted') return toast('Notifications were not enabled');
+  if (state.me.pushEnabled) return enableBackgroundPush();
+  toast('Notifications enabled while Amoura is open. Background delivery is not configured on this site yet.');
+  await refresh();
+}
+
+function pushApplicationServerKey(value) {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64 + '='.repeat((4 - base64.length % 4) % 4));
+  return Uint8Array.from(raw, (char) => char.charCodeAt(0));
+}
+
+async function enableBackgroundPush() {
+  if (!state.me.pushEnabled || !state.me.pushPublicKey) {
+    throw new Error('Background notifications are not configured on this site yet.');
+  }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    throw new Error('This browser does not support locked-screen notifications. Install Amoura and try a supported browser.');
+  }
+  const registration = await navigator.serviceWorker.ready;
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription) {
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: pushApplicationServerKey(state.me.pushPublicKey),
+    });
+  }
+  await post('/api/push-subscription', { action: 'subscribe', subscription: subscription.toJSON() });
+  pushReady = true;
+  toast('Background alerts enabled');
+  await refresh();
+}
+
+async function disableBackgroundPush() {
+  const registration = await navigator.serviceWorker.ready;
+  const subscription = await registration.pushManager.getSubscription();
+  if (subscription) {
+    await post('/api/push-subscription', { action: 'unsubscribe', endpoint: subscription.endpoint });
+    await subscription.unsubscribe();
+  }
+  pushReady = false;
+  toast('Background alerts disabled');
   await refresh();
 }
 
 function notificationBox() {
   const supported = 'Notification' in window;
   const permission = supported ? Notification.permission : 'unsupported';
+  const pushSupported = state.me.pushEnabled && 'serviceWorker' in navigator && 'PushManager' in window;
+  const vibrate = h('input', {
+    type: 'checkbox',
+    checked: vibrationEnabled(),
+    onchange: () => {
+      try { localStorage.setItem('amoura-vibrate', vibrate.checked ? 'on' : 'off'); } catch (error) {
+        console.warn('Could not save vibration preference:', error.name);
+      }
+      if (vibrate.checked) navigator.vibrate?.(80);
+    },
+  });
   const description = !supported
     ? 'This browser does not support notifications.'
     : permission === 'granted'
-      ? 'You will see a private alert for new messages while Amoura is open in the background.'
+      ? pushSupported
+        ? 'Alerts can reach this device while Amoura is closed when background push is enabled below. Lock-screen display follows your device settings.'
+        : 'You will see alerts while Amoura is open. Background push is not configured for this site yet.'
       : permission === 'denied'
         ? 'Notifications are blocked. Change this site permission in your browser settings.'
-        : 'Allow message alerts while Amoura is open in the background.';
+        : 'Allow message alerts. Background push can also reach supported devices when Amoura is closed.';
   return h('div', { class: 'box' },
     h('h3', {}, 'Notifications'),
     h('p', { class: 'muted' }, description),
-    permission === 'default' && btn('Enable notifications', enableNotifications, 'primary'));
+    permission === 'default' && btn('Enable notifications', enableNotifications, 'primary'),
+    permission === 'granted' && pushSupported && btn(pushReady ? 'Disable background alerts' : 'Enable locked-screen alerts',
+      pushReady ? disableBackgroundPush : enableBackgroundPush, 'primary'),
+    h('label', { class: 'check' }, vibrate, 'Vibrate for new message alerts'));
 }
 
 function maybePromptForNotifications() {
@@ -941,23 +1111,32 @@ function maybePromptForNotifications() {
   }
   openModal(
     h('h2', {}, 'Enable notifications?'),
-    h('p', { class: 'muted' }, 'Get a private alert for new messages while Amoura is open in the background. You can change this later in My profile.'),
+    h('p', { class: 'muted' }, 'Get message alerts. If your browser and device support it, background push can show notifications while Amoura is closed.'),
     btn('Enable notifications', async () => { closeModal(); await enableNotifications(); }, 'primary'),
     btn('Not now', closeModal, 'quiet'));
 }
 
 function notifyMessage(message, groupTitle = null, target = {}) {
-  if (!document.hidden || !('Notification' in window) || Notification.permission !== 'granted') return;
   const sender = message.from === state.me.username ? message.to : message.from;
-  const title = groupTitle || friendOf(sender)?.name || `@${sender}`;
+  const friend = friendOf(sender);
+  const important = Boolean(friend?.important);
+  if (vibrationEnabled() && (important || document.hidden || chatWith !== sender)) {
+    navigator.vibrate?.(important ? [110, 70, 110, 70, 220] : [140]);
+  }
+  if (!document.hidden || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const title = `${important ? '★ ' : ''}${groupTitle || friend?.name || `@${sender}`}`;
   const destination = target.groupId
     ? `/#group/${encodeURIComponent(target.groupId)}`
     : `/#chat/${encodeURIComponent(sender)}`;
   const options = {
-    body: 'You have a new message. Open Amoura to read it.',
+    body: important && message.text ? message.text.slice(0, 180) : 'You have a new message. Open Amoura to read it.',
     icon: '/icons/icon-192.png',
     tag: `amoura-${message.id}`,
-    data: { url: destination },
+    renotify: important,
+    requireInteraction: important,
+    vibrate: important ? [110, 70, 110, 70, 220] : [140],
+    actions: [{ action: 'reply', title: 'Reply' }, { action: 'open', title: 'Open' }],
+    data: { url: destination, important },
   };
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.ready
@@ -967,10 +1146,41 @@ function notifyMessage(message, groupTitle = null, target = {}) {
     const notification = new Notification(title, options);
     notification.onclick = () => { window.focus(); openChat(sender); notification.close(); };
   }
+
+  async function requestMediaPermission(kind) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Camera and microphone access need HTTPS and a supported browser.');
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: kind === 'microphone',
+        video: kind === 'camera',
+      });
+      toast(`${kind === 'camera' ? 'Camera' : 'Microphone'} allowed. Change saved access in your browser or device settings.`);
+    } catch (error) {
+      if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
+        throw new Error(`Allow ${kind} access in your browser or device settings to use it in Amoura.`);
+      }
+      throw error;
+    } finally {
+      stream?.getTracks().forEach((track) => track.stop());
+    }
+  }
+
+  function deviceAccessBox() {
+    return h('div', { class: 'box' },
+      h('h3', {}, 'Camera, microphone and photos'),
+      h('p', { class: 'muted' }, 'Amoura asks for camera or microphone access only when you choose a call, camera or voice feature. Your browser or device may offer one-time or remembered access; change it later in its site permissions.'),
+      h('div', { class: 'row' },
+        btn('Check camera access', () => requestMediaPermission('camera')),
+        btn('Check microphone access', () => requestMediaPermission('microphone'))),
+      h('p', { class: 'muted' }, 'Photos and videos open in your device’s file/gallery picker when you tap an upload button. Browsers do not let websites keep permanent access to your entire gallery; choose files each time.'));
+  }
 }
 
 function deleteBox() {
-  const password = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Your password' });
+  const password = passwordField({ autocomplete: 'current-password', placeholder: 'Your password' });
   return h('div', { class: 'box' },
     h('h3', {}, 'Delete my account'),
     h('p', { class: 'muted' }, 'This permanently removes your profile, pictures, moments and every message you sent or received. It cannot be undone.'),
@@ -979,6 +1189,7 @@ function deleteBox() {
     btn('Delete my account forever', async () => {
       if (!password.value) throw new Error('Type your password to confirm.');
       if (!window.confirm('Delete your Amoura account for good? This cannot be undone.')) return;
+      await removePushSubscription();
       await post('/api/delete-account', { password: password.value });
       signedOut();
       toast('Your account was deleted.');
@@ -1150,7 +1361,8 @@ function connect() {
         return;
       }
     } else if (m.from !== state.me.username) {
-      toast(`New message from ${friendOf(m.from)?.name || m.from}`);
+      const sender = friendOf(m.from);
+      toast(`${sender?.important ? '★ Important message from ' : 'New message from '}${sender?.name || m.from}`);
     }
     refresh().catch(() => {});
   });
@@ -1233,9 +1445,15 @@ function followInviteLink() {
 
 async function start() {
   // Password-reset links use /reset-password?token=... (legacy hash links still work).
-  const queryToken = new URLSearchParams(location.search).get('token');
+  const resetParams = new URLSearchParams(location.search);
+  const queryToken = resetParams.get('token');
+  const resetUsername = resetParams.get('username');
+  if (location.pathname === '/reset-password') {
+    if (/^[a-f0-9]{64}$/.test(queryToken || '')) return renderReset(queryToken);
+    if (resetUsername) return renderResetCode(resetUsername.trim().toLowerCase().replace(/^@/, ''));
+    return renderForgot();
+  }
   const reset = /^#reset\/([a-f0-9]{64})$/.exec(location.hash);
-  if (location.pathname === '/reset-password' && /^[a-f0-9]{64}$/.test(queryToken || '')) return renderReset(queryToken);
   if (reset) return renderReset(reset[1]);
   if (!state) showCard(h('h1', {}, 'Amoura'), h('p', { class: 'muted' }, 'Connecting securely…'));
   try {
@@ -1246,6 +1464,7 @@ async function start() {
   }
   render();
   connect();
+  restorePushSubscription().catch((error) => console.warn('Could not restore background notifications:', error.name));
   followInviteLink();
   if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) {
     setTimeout(maybePromptForNotifications, 0);

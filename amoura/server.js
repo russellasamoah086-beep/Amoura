@@ -1,6 +1,6 @@
 'use strict';
 
-// Amoura server. No third-party packages: run it with `node server.js`.
+// Amoura server. Run it with `node server.js`.
 //
 // How the "live" part works:
 //   browser -> server : ordinary POST requests
@@ -13,6 +13,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const webPush = require('web-push');
 const { db, save, saveNow, newId, filePath, storeFile, deleteFile } = require('./lib/store');
 const mail = require('./lib/mail');
 
@@ -41,6 +42,16 @@ const isAdmin = (user) => ADMINS.includes(user.username);
 // The address of the site, used for the link inside reset emails.
 const APP_URL = (process.env.APP_URL || '').replace(/\/+$/, '');
 const RESET_LIFETIME = 60 * 60 * 1000;
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || '';
+const vapidSettings = [VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT];
+const hasVapidSetting = vapidSettings.some(Boolean);
+if (hasVapidSetting && !vapidSettings.every(Boolean)) {
+  throw new Error('Set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT together to enable push notifications.');
+}
+const PUSH_ENABLED = hasVapidSetting;
+if (PUSH_ENABLED) webPush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 
 // ---------------------------------------------------------------- helpers ---
 
@@ -353,7 +364,10 @@ function appState(me) {
       last = m;
       if (m.to === me.username && !m.read) unread++;
     }
-    return { ...card(friend), unread, last: last ? publicMessage(last) : null };
+    return {
+      ...card(friend), unread, last: last ? publicMessage(last) : null,
+      important: Array.isArray(me.importantFriends) && me.importantFriends.includes(friend.username),
+    };
   });
 
   const stillFresh = db.stories.filter((s) => s.at > Date.now() - DAY);
@@ -370,6 +384,8 @@ function appState(me) {
       ...card(me), bio: me.bio, aboutVisibility: me.aboutVisibility,
       locationSharing: me.locationSharing,
       email: me.email || '', admin: isAdmin(me), canEmail: mail.enabled,
+      importantFriends: Array.isArray(me.importantFriends) ? me.importantFriends : [],
+      pushEnabled: PUSH_ENABLED, pushPublicKey: PUSH_ENABLED ? VAPID_PUBLIC_KEY : '',
     },
     friends,
     incoming: cards(me.incoming),
@@ -400,6 +416,8 @@ function friendAction(me, name, action) {
     remove(other.friends, me.username);
     remove(me.incoming, other.username);
     remove(other.incoming, me.username);
+    remove(me.importantFriends || [], other.username);
+    remove(other.importantFriends || [], me.username);
     endCallsBetween(me.username, other.username);
   };
 
@@ -419,6 +437,12 @@ function friendAction(me, name, action) {
     case 'remove': separate(); break;
     case 'block': separate(); addOnce(me.blocked, other.username); break;
     case 'unblock': remove(me.blocked, other.username); break;
+    case 'important':
+      if (!areFriends(me, other)) fail(403, 'Add this person as a friend before marking them important.');
+      if (!Array.isArray(me.importantFriends)) me.importantFriends = [];
+      if (me.importantFriends.includes(other.username)) remove(me.importantFriends, other.username);
+      else addOnce(me.importantFriends, other.username);
+      break;
     default: fail(400, 'Unknown action.');
   }
   save();
@@ -443,7 +467,32 @@ function addMessage(from, to, extra) {
   const view = publicMessage(message);
   emit(from.username, 'message', view);
   emit(to.username, 'message', view);
+  const important = Array.isArray(to.importantFriends) && to.importantFriends.includes(from.username);
+  sendPush(to.username, {
+    title: `${important ? '★ ' : ''}${from.name}`,
+    body: important && message.text ? message.text.slice(0, 180) : 'You have a new message.',
+    url: `/#chat/${encodeURIComponent(from.username)}`,
+    tag: `amoura-${message.id}`,
+    important,
+  });
   return view;
+}
+
+function sendPush(username, payload) {
+  if (!PUSH_ENABLED) return;
+  const subscriptions = db.pushSubscriptions?.[username] || [];
+  for (const subscription of [...subscriptions]) {
+    Promise.resolve().then(() => webPush.sendNotification(subscription, JSON.stringify(payload))).catch((error) => {
+      if (error.statusCode === 404 || error.statusCode === 410) {
+        const current = db.pushSubscriptions?.[username] || [];
+        db.pushSubscriptions[username] = current.filter((item) => item.endpoint !== subscription.endpoint);
+        if (!db.pushSubscriptions[username].length) delete db.pushSubscriptions[username];
+        save();
+      } else {
+        console.error('Could not send a push notification:', error.statusCode || error.name || 'push error');
+      }
+    });
+  }
 }
 
 function myMessage(me, id) {
@@ -793,6 +842,7 @@ function suspendUser(user) {
 function eraseUser(user) {
   const name = user.username;
   endCallsOf(name, 'The other person left Amoura.');
+  delete db.pushSubscriptions?.[name];
 
   const kept = [];
   for (const m of db.messages) {
@@ -812,6 +862,7 @@ function eraseUser(user) {
     remove(other.friends, name);
     remove(other.incoming, name);
     remove(other.blocked, name);
+    remove(other.importantFriends || [], name);
     other.gallery.forEach((item) => remove(item.likes, name));
   }
   dropSessions(name);
@@ -903,7 +954,7 @@ async function handleApi(req, res, url) {
     if (Object.values(db.users).some((u) => (u.email || '').toLowerCase() === email)) fail(409, 'That email is already in use.');
     db.users[username] = {
       username, name, salt, hash, email, bio: '', avatar: null, gallery: [], createdAt: Date.now(),
-      friends: [], incoming: [], blocked: [],
+      friends: [], incoming: [], blocked: [], importantFriends: [],
       aboutVisibility: 'friends', locationSharing: 'off', location: null,
       lastSeen: Date.now(),
     };
@@ -928,34 +979,63 @@ async function handleApi(req, res, url) {
   if (method === 'POST' && (first === 'forgot' || first === 'forgot-password')) {
     rateLimit(`forgot:${ip}`, 10, 60 * 60 * 1000);
     if (!mail.enabled) fail(503, 'Password reset email is not configured for this site yet.');
-    if (!APP_URL) fail(503, 'APP_URL must be configured before password reset links can be sent.');
+    if (!APP_URL) fail(503, 'APP_URL must be configured before reset-page links can be sent.');
     const body = await readJson(req);
     const username = cleanText(body.username, 40).toLowerCase().replace(/^@/, '');
     const user = findUser(username);
     // The answer is always the same, so nobody can use this to check who has an account.
-    const answer = { message: 'If that account has a recovery email, a reset link is on its way. It works for one hour.' };
+    const answer = { message: 'If that account has a recovery email, a six-digit reset code will be sent. It expires in one hour. Check your inbox and spam folder; if it does not arrive, ask the site owner to check the mail settings.' };
     try { rateLimit(`forgot-user:${username}`, 3, 60 * 60 * 1000); } catch { return sendJson(res, 200, answer); }
     if (user && user.email && !user.suspended) {
       for (const [key, entry] of Object.entries(db.resets)) if (entry.username === username) delete db.resets[key];
-      const token = crypto.randomBytes(32).toString('hex');
-      db.resets[sha256(token)] = { username, expires: Date.now() + RESET_LIFETIME };
+      const code = String(crypto.randomInt(100000, 1000000));
+      const codeKey = sha256(`reset-code:${username}:${code}`);
+      db.resets[codeKey] = { username, expires: Date.now() + RESET_LIFETIME, kind: 'code' };
       save();
       try {
         await mail.send({
           to: user.email,
-          subject: 'Reset your Amoura password',
+          subject: 'Your Amoura password reset code',
           text: `Hi ${user.name},\n\nSomeone asked to reset the password for @${username} on Amoura. `
-            + `If that was you, open this link within one hour:\n\n${APP_URL}/#reset/${token}\n\n`
+            + `Enter this six-digit code on the password reset page within one hour:\n\n${code}\n\n`
+            + `Reset page: ${APP_URL}/reset-password?username=${encodeURIComponent(username)}\n\n`
             + 'If it was not you, just ignore this email. Your password stays the same.\n\n- Amoura',
         });
         console.log(`Reset email sent to ${user.email}`);
       } catch (error) {
-        delete db.resets[sha256(token)];
+        delete db.resets[codeKey];
         save();
         console.error('Could not send the reset email:', error.code || error.name || 'mail error');
+        fail(502, 'We could not send a reset code right now. Please try again later.');
       }
     }
     return sendJson(res, 200, answer);
+  }
+
+  if (method === 'POST' && first === 'reset-code') {
+    rateLimit(`reset-code:${ip}`, 30, 60 * 60 * 1000);
+    const body = await readJson(req);
+    const username = cleanText(body.username, 40).toLowerCase().replace(/^@/, '');
+    const code = typeof body.code === 'string' ? body.code : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    rateLimit(`reset-code-user:${ip}:${username}`, 10, 60 * 60 * 1000);
+    rateLimit(`reset-code-account:${username}`, 20, 60 * 60 * 1000);
+    const codeKey = sha256(`reset-code:${username}:${code}`);
+    const entry = db.resets[codeKey];
+    const expired = 'That code is invalid or expired. Request a new reset code and try again.';
+    if (!/^\d{6}$/.test(code) || !entry || entry.kind !== 'code' || entry.username !== username
+      || entry.expires < Date.now() || !findUser(username)) fail(400, expired);
+    if (password.length < 8 || password.length > 200) fail(400, 'Use a password of at least 8 characters.');
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = await scrypt(password, salt);
+    if (db.resets[codeKey] !== entry || entry.expires < Date.now()) fail(400, expired);
+    const user = findUser(username);
+    if (!user || user.suspended) fail(400, expired);
+    Object.assign(user, { salt, hash });
+    for (const [key, value] of Object.entries(db.resets)) if (value.username === username) delete db.resets[key];
+    dropSessions(username);
+    save();
+    return sendJson(res, 200, {});
   }
 
   if (method === 'POST' && first === 'reset') {
@@ -1242,6 +1322,44 @@ async function handleApi(req, res, url) {
   if (method === 'POST' && first === 'friends' && second) {
     friendAction(me, second, body.action);
     return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'push-subscription') {
+    if (!PUSH_ENABLED) fail(503, 'Background push is not configured for this site.');
+    if (body.action === 'unsubscribe') {
+      const endpoint = typeof body.endpoint === 'string' ? body.endpoint : '';
+      const subscriptions = db.pushSubscriptions?.[me.username] || [];
+      db.pushSubscriptions[me.username] = subscriptions.filter((item) => item.endpoint !== endpoint);
+      if (!db.pushSubscriptions[me.username].length) delete db.pushSubscriptions[me.username];
+      save();
+      return sendJson(res, 200, {});
+    }
+    if (body.action !== 'subscribe') fail(400, 'Unknown push subscription action.');
+    const subscription = body.subscription;
+    if (!subscription || typeof subscription.endpoint !== 'string' || subscription.endpoint.length > 2048
+      || typeof subscription.keys?.p256dh !== 'string' || subscription.keys.p256dh.length > 256
+      || typeof subscription.keys?.auth !== 'string' || subscription.keys.auth.length > 256) {
+      fail(400, 'That push subscription is invalid.');
+    }
+    let endpoint;
+    try { endpoint = new URL(subscription.endpoint); } catch { fail(400, 'That push subscription is invalid.'); }
+    const host = endpoint.hostname.toLowerCase();
+    const supportedPushHost = host === 'fcm.googleapis.com'
+      || host.endsWith('.push.services.mozilla.com')
+      || host === 'web.push.apple.com'
+      || host.endsWith('.notify.windows.com');
+    if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password
+      || (endpoint.port && endpoint.port !== '443') || !supportedPushHost) {
+      fail(400, 'That push service is not supported.');
+    }
+    if (!db.pushSubscriptions) db.pushSubscriptions = {};
+    const subscriptions = db.pushSubscriptions[me.username] || [];
+    db.pushSubscriptions[me.username] = [
+      ...subscriptions.filter((item) => item.endpoint !== subscription.endpoint),
+      { endpoint: subscription.endpoint, keys: subscription.keys },
+    ];
+    save();
+    return sendJson(res, 200, { enabled: true });
   }
 
   if (method === 'POST' && first === 'messages' && second) {

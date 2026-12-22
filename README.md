@@ -17,6 +17,7 @@ Set these as environment variables in your Render service's Environment settings
 | `DATA_DIR` | Where accounts and uploads are saved. On a host, point it at a volume, e.g. `/data` |
 | `APP_URL` | Your site's address, e.g. `https://amoura-app-2wha.onrender.com`. Needed for reset links |
 | `EMAIL_USER`, `EMAIL_PASS` | Gmail sender address and 16-character Google App Password (without spaces) |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | Optional Web Push configuration for notifications while the app is closed |
 | `ADMIN_USERS` | Usernames allowed to see the Admin tab, e.g. `yourname` |
 | `TURN_KEY_ID`, `TURN_API_TOKEN` | Cloudflare relay so calls work on strict networks |
 | `PORT` | Default 3000 (hosts usually set it for you) |
@@ -34,8 +35,14 @@ Names like "admin" and "support" cannot be registered.
 3. In the same Security area, search for "App passwords" and create one called Amoura.
    Google shows 16 letters. Spaces do not matter.
 4. Set `EMAIL_USER` (the Gmail address), `EMAIL_PASS` (the 16-character Google App Password without spaces), and `APP_URL` (your deployed site URL). Amoura sends through `smtp.gmail.com` on port 587.
-5. New accounts provide a recovery email at signup. Existing users can add or update it under My profile. Password-reset links are sent to that saved address after they enter their username on the sign-in page.
-Links work once and expire after an hour. Successful deliveries are recorded in Render Logs. Gmail limits sending to about 500 emails a day.
+5. New accounts provide a recovery email at signup. Existing users can add or update it under My profile. After entering their username on the sign-in page, users receive a six-digit reset code at that saved address and enter it on the separate `/reset-password` page.
+Codes work once and expire after an hour. If Gmail rejects the message, the page reports a send failure instead of claiming the code was sent. Successful deliveries are recorded in Render Logs. Gmail limits sending to about 500 emails a day.
+
+### Priority messages and device access
+1. Mark a friend important in the Friends or Chats list to pin their chat and prioritize their alerts.
+2. For notifications while the app is closed, generate a VAPID key pair with `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (for example, `mailto:you@example.com`) in Render. Enable notifications in My profile and install Amoura on supported devices.
+3. Device lock-screen visibility depends on browser and operating-system notification settings. The notification's Reply action opens that friend's chat; web browsers do not support a portable typed reply directly from the lock screen.
+4. Camera and microphone access is requested only when selected. Browser/device permission prompts control whether access is one-time or remembered; change saved access in device or browser settings. Photos and videos use the device's picker each time because websites cannot keep permanent access to a whole gallery.
 
 ### Calls on strict networks (Cloudflare relay)
 1. Create a free Cloudflare account, open **Realtime**, then **TURN Server**, and create a key.
