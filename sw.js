@@ -4,8 +4,8 @@
 // Only the app's own files are kept. Messages, pictures and everything else
 // private always come live from the server and are never stored here.
 
-const CACHE = 'amoura-shell-v2';
-const SHELL = ['/', '/styles.css', '/app.js', '/calls.js', '/icons/icon.svg', '/icons/icon-192.png'];
+const CACHE = 'amoura-shell-v6';
+const SHELL = ['/', '/styles.css', '/app.js', '/calls.js', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -37,4 +37,15 @@ self.addEventListener('fetch', (event) => {
       })
       .catch(() => caches.match(request, { ignoreSearch: true })),
   );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const destination = new URL(event.notification.data?.url || '/', self.location.origin);
+  if (destination.origin !== self.location.origin) return;
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+    const open = clients.find((client) => new URL(client.url).origin === self.location.origin);
+    if (open) return open.navigate(destination.href).then(() => open.focus());
+    return self.clients.openWindow(destination.href);
+  }));
 });

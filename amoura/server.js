@@ -21,6 +21,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const SESSION_DAYS = 30;
 const DAY = 24 * 60 * 60 * 1000;
 const LOCATION_LIFETIME = 60 * 60 * 1000; // a shared location fades after 1 hour
+const CHAT_BACKGROUNDS = ['#173a2f', '#203c62', '#512e4a', '#51402a', '#37424b'];
 const MB = 1024 * 1024;
 const UPLOAD_LIMITS = { avatar: 5 * MB, gallery: 40 * MB, story: 40 * MB, message: 40 * MB, sticker: 12 * MB };
 const STORAGE_PER_USER = 500 * MB;
@@ -38,7 +39,7 @@ const ADMINS = (process.env.ADMIN_USERS || '')
 const isAdmin = (user) => ADMINS.includes(user.username);
 
 // The address of the site, used for the link inside reset emails.
-const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+const APP_URL = (process.env.APP_URL || '').replace(/\/+$/, '');
 const RESET_LIFETIME = 60 * 60 * 1000;
 
 // ---------------------------------------------------------------- helpers ---
@@ -75,6 +76,8 @@ function requireFriend(me, name) {
   if (!areFriends(me, user)) fail(403, 'You can only do that with friends.');
   return user;
 }
+
+const chatKey = (a, b) => [a, b].sort().join(':');
 
 // ------------------------------------------------------------ live stream ---
 
@@ -325,6 +328,7 @@ function publicMessage(m) {
   const hidden = m.viewOnce || m.deleted;
   return {
     id: m.id, from: m.from, to: m.to, at: m.at, read: m.read,
+    expiresAt: m.expiresAt || null,
     text: m.deleted ? '' : m.text,
     media: !hidden && m.file ? { url: `/media/${m.file}`, type: m.type, voice: m.voice } : null,
     viewOnce: Boolean(m.viewOnce) && !m.deleted,
@@ -365,7 +369,7 @@ function appState(me) {
     me: {
       ...card(me), bio: me.bio, aboutVisibility: me.aboutVisibility,
       locationSharing: me.locationSharing,
-      email: me.email || '', admin: isAdmin(me), canEmail: mail.enabled && Boolean(PUBLIC_URL),
+      email: me.email || '', admin: isAdmin(me), canEmail: mail.enabled,
     },
     friends,
     incoming: cards(me.incoming),
@@ -425,11 +429,14 @@ function friendAction(me, name, action) {
 // --------------------------------------------------------------- messages ---
 
 function addMessage(from, to, extra) {
+  const at = Date.now();
+  const { disappearAfter, ...fields } = extra;
   const message = {
-    id: newId(), from: from.username, to: to.username, at: Date.now(),
+    id: newId(), from: from.username, to: to.username, at,
     text: '', file: null, type: null, voice: false, card: null,
     viewOnce: false, opened: false, read: false, deleted: false, reactions: {},
-    ...extra,
+    expiresAt: disappearAfter === false ? null : at + DAY,
+    ...fields,
   };
   db.messages.push(message);
   save();
@@ -441,6 +448,10 @@ function addMessage(from, to, extra) {
 
 function myMessage(me, id) {
   const m = db.messages.find((x) => x.id === id);
+  if (m?.expiresAt && m.expiresAt <= Date.now()) {
+    expireMessages();
+    fail(404, 'Message not found.');
+  }
   if (!m || (m.from !== me.username && m.to !== me.username)) fail(404, 'Message not found.');
   return m;
 }
@@ -464,11 +475,14 @@ function publicGroup(group) {
 }
 
 function addGroupMessage(me, group, extra) {
+  const at = Date.now();
+  const { disappearAfter, ...fields } = extra;
   const message = {
-    id: newId(), from: me.username, to: null, groupId: group.id, at: Date.now(),
+    id: newId(), from: me.username, to: null, groupId: group.id, at,
     text: '', file: null, type: null, voice: false, card: null,
     viewOnce: false, opened: false, read: false, deleted: false, reactions: {},
-    ...extra,
+    expiresAt: disappearAfter === false ? null : at + DAY,
+    ...fields,
   };
   db.messages.push(message);
   save();
@@ -483,6 +497,21 @@ function messageChanged(m) {
   emit(m.from, 'message-update', view);
   if (m.groupId && db.groups[m.groupId]) db.groups[m.groupId].members.forEach((name) => emit(name, 'message-update', view));
   else emit(m.to, 'message-update', view);
+}
+
+function expireMessages(now = Date.now()) {
+  const expired = db.messages.filter((message) => message.expiresAt && message.expiresAt <= now);
+  for (const message of expired) {
+    deleteFile(message.file);
+    remove(db.messages, message);
+    const recipients = message.groupId
+      ? db.groups[message.groupId]?.members || []
+      : [message.to];
+    for (const username of new Set([message.from, ...recipients])) {
+      emit(username, 'message-expired', { id: message.id, groupId: message.groupId || null });
+    }
+  }
+  if (expired.length) save();
 }
 
 // ----------------------------------------------------------------- nearby ---
@@ -614,21 +643,22 @@ async function handleUpload(req, me, query) {
     const file = keep();
     if (groupId) {
       const group = groupFor(me, groupId);
-      addGroupMessage(me, group, { file, type, sticker: true });
+      addGroupMessage(me, group, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0' });
     } else {
       const friend = requireFriend(me, to);
-      addMessage(me, friend, { file, type, sticker: true });
+      addMessage(me, friend, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0' });
     }
     return {};
   } else {
     const groupId = query.get('group');
     const viewOnce = query.get('viewOnce') === '1' && kind !== 'audio';
+    const disappearAfter = query.get('disappearAfter') !== '0';
     if (groupId) {
       const group = groupFor(me, groupId);
-      addGroupMessage(me, group, { file: keep(), type, voice: kind === 'audio', viewOnce });
+      addGroupMessage(me, group, { file: keep(), type, voice: kind === 'audio', viewOnce, disappearAfter });
     } else {
       const friend = requireFriend(me, query.get('to'));
-      addMessage(me, friend, { file: keep(), type, voice: kind === 'audio', viewOnce });
+      addMessage(me, friend, { file: keep(), type, voice: kind === 'audio', viewOnce, disappearAfter });
     }
     return {};
   }
@@ -645,7 +675,7 @@ function canSeeFile(me, id) {
   const owner = findUser(file.owner);
   if (!owner) return false;
   if (file.purpose === 'message' || file.purpose === 'sticker') {
-    return db.messages.some((m) => m.file === id && !m.viewOnce && !m.deleted
+    return db.messages.some((m) => m.file === id && !m.viewOnce && !m.deleted && (!m.expiresAt || m.expiresAt > Date.now())
       && (m.from === me.username || m.to === me.username || (m.groupId && db.groups[m.groupId]?.members.includes(me.username))));
   }
   if (owner === me) return true;
@@ -864,10 +894,13 @@ async function handleApi(req, res, url) {
     if (body.adult !== true) fail(400, 'Amoura is only for people aged 18 and over.');
     if (RESERVED_NAMES.includes(username)) fail(409, 'That username is taken.');
     const email = cleanEmail(body.email);
+    if (!email) fail(400, 'Email is required.');
+    if (Object.values(db.users).some((u) => (u.email || '').toLowerCase() === email)) fail(409, 'That email is already in use.');
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = await scrypt(password, salt);
     // Checked after the await so two people can't grab the same name at once.
     if (username in db.users) fail(409, 'That username is taken.');
+    if (Object.values(db.users).some((u) => (u.email || '').toLowerCase() === email)) fail(409, 'That email is already in use.');
     db.users[username] = {
       username, name, salt, hash, email, bio: '', avatar: null, gallery: [], createdAt: Date.now(),
       friends: [], incoming: [], blocked: [],
@@ -892,9 +925,10 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, {});
   }
 
-  if (method === 'POST' && first === 'forgot') {
+  if (method === 'POST' && (first === 'forgot' || first === 'forgot-password')) {
     rateLimit(`forgot:${ip}`, 10, 60 * 60 * 1000);
-    if (!mail.enabled || !PUBLIC_URL) fail(503, 'Password reset is not switched on for this site yet.');
+    if (!mail.enabled) fail(503, 'Password reset email is not configured for this site yet.');
+    if (!APP_URL) fail(503, 'APP_URL must be configured before password reset links can be sent.');
     const body = await readJson(req);
     const username = cleanText(body.username, 40).toLowerCase().replace(/^@/, '');
     const user = findUser(username);
@@ -906,14 +940,20 @@ async function handleApi(req, res, url) {
       const token = crypto.randomBytes(32).toString('hex');
       db.resets[sha256(token)] = { username, expires: Date.now() + RESET_LIFETIME };
       save();
-      // Not awaited: the reply should not reveal whether an email was sent.
-      mail.send({
-        to: user.email,
-        subject: 'Reset your Amoura password',
-        text: `Hi ${user.name},\n\nSomeone asked to reset the password for @${username} on Amoura. `
-          + `If that was you, open this link within one hour:\n\n${PUBLIC_URL}/#reset/${token}\n\n`
-          + 'If it was not you, just ignore this email. Your password stays the same.\n\n- Amoura',
-      }).catch((error) => console.error('Could not send the reset email:', error.message));
+      try {
+        await mail.send({
+          to: user.email,
+          subject: 'Reset your Amoura password',
+          text: `Hi ${user.name},\n\nSomeone asked to reset the password for @${username} on Amoura. `
+            + `If that was you, open this link within one hour:\n\n${APP_URL}/#reset/${token}\n\n`
+            + 'If it was not you, just ignore this email. Your password stays the same.\n\n- Amoura',
+        });
+        console.log(`Reset email sent to ${user.email}`);
+      } catch (error) {
+        delete db.resets[sha256(token)];
+        save();
+        console.error('Could not send the reset email:', error.code || error.name || 'mail error');
+      }
     }
     return sendJson(res, 200, answer);
   }
@@ -944,10 +984,14 @@ async function handleApi(req, res, url) {
 
   if (method === 'GET') {
     if (first === 'events') return openStream(req, res, me, cleanText(url.searchParams.get('client'), 64) || newId());
-    if (first === 'state') return sendJson(res, 200, { ...appState(me), groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map(publicGroup) });
+    if (first === 'state') {
+      expireMessages();
+      return sendJson(res, 200, { ...appState(me), groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map(publicGroup) });
+    }
     if (first === 'groups' && !second) return sendJson(res, 200, { groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map(publicGroup) });
     if (first === 'groups' && second === 'discover') return sendJson(res, 200, { groups: Object.values(db.groups).filter((g) => g.kind === 'community' && !g.members.includes(me.username)).slice(0, 100).map(publicGroup) });
     if (first === 'groups' && second && third === 'messages') {
+      expireMessages();
       const group = groupFor(me, second);
       return sendJson(res, 200, { messages: db.messages.filter((m) => m.groupId === group.id).slice(-300).map(publicMessage), group: publicGroup(group) });
     }
@@ -970,11 +1014,24 @@ async function handleApi(req, res, url) {
         .map((u) => ({ ...card(u), relationship: relationship(me, u) }));
       return sendJson(res, 200, { people });
     }
+    if (first === 'users' && second === 'online') {
+      const people = Object.values(db.users)
+        .filter((user) => user !== me && !user.suspended && isOnline(user.username) && !isBlocked(me, user))
+        .map((user) => ({ ...card(user), relationship: relationship(me, user) }));
+      return sendJson(res, 200, { people });
+    }
     if (first === 'users' && second) return sendJson(res, 200, profile(me, otherUser(me, second)));
     if (first === 'messages' && second) {
+      expireMessages();
       const friend = requireFriend(me, second);
       const list = db.messages.filter((m) => between(m, me.username, friend.username)).slice(-200);
-      return sendJson(res, 200, { messages: list.map(publicMessage) });
+      const key = chatKey(me.username, friend.username);
+      const request = db.chatBackgroundRequests[key];
+      return sendJson(res, 200, {
+        messages: list.map(publicMessage),
+        background: db.chatBackgrounds[key] || null,
+        backgroundRequest: request?.to === me.username ? { from: request.from, color: request.color } : null,
+      });
     }
   }
 
@@ -997,6 +1054,39 @@ async function handleApi(req, res, url) {
 
   const body = await readJson(req);
 
+  if (method === 'POST' && first === 'chat-background' && second) {
+    const friend = requireFriend(me, second);
+    const key = chatKey(me.username, friend.username);
+    const request = db.chatBackgroundRequests[key];
+    if (body.action === 'request') {
+      rateLimit(`background:${me.username}`, 10, 60 * 60 * 1000);
+      if (!CHAT_BACKGROUNDS.includes(body.color)) fail(400, 'Choose one of the available chat backgrounds.');
+      if (request && request.from !== me.username) fail(409, 'The other person already suggested a background. Respond to their request first.');
+      db.chatBackgroundRequests[key] = { from: me.username, to: friend.username, color: body.color, at: Date.now() };
+      save();
+      emit(friend.username, 'background-request', { from: me.username, color: body.color });
+      return sendJson(res, 200, { pending: true });
+    }
+    if (!request || request.to !== me.username || request.from !== friend.username) {
+      fail(409, 'There is no pending background request from that person.');
+    }
+    if (body.action === 'accept') {
+      db.chatBackgrounds[key] = request.color;
+      delete db.chatBackgroundRequests[key];
+      save();
+      for (const username of [me.username, friend.username]) {
+        emit(username, 'background-changed', { other: username === me.username ? friend.username : me.username, color: request.color });
+      }
+      return sendJson(res, 200, { background: request.color });
+    }
+    if (body.action === 'decline') {
+      delete db.chatBackgroundRequests[key];
+      save();
+      emit(friend.username, 'background-declined', { other: me.username });
+      return sendJson(res, 200, {});
+    }
+    fail(400, 'Unknown background action.');
+  }
 
   if (method === 'POST' && first === 'groups' && !second) {
     rateLimit(`group:${me.username}`, 12, 60 * 60 * 1000);
@@ -1023,7 +1113,9 @@ async function handleApi(req, res, url) {
     const text = cleanText(body.text, 4000);
     const sticker = cleanText(body.sticker, 40);
     if (!text && !sticker) fail(400, 'Write a message or choose a sticker.');
-    return sendJson(res, 200, addGroupMessage(me, group, { text, sticker: sticker || null }));
+    return sendJson(res, 200, addGroupMessage(me, group, {
+      text, sticker: sticker || null, disappearAfter: body.disappearAfter !== false,
+    }));
   }
 
   if (method === 'POST' && first === 'groups' && second && third === 'join') {
@@ -1074,7 +1166,10 @@ async function handleApi(req, res, url) {
   if (method === 'POST' && first === 'email') {
     rateLimit(`email:${me.username}`, 10, 10 * 60 * 1000);
     if (!(await passwordMatches(me, body.password))) fail(403, 'That password is not right.');
-    me.email = cleanEmail(body.email);
+    const email = cleanEmail(body.email);
+    if (!email) fail(400, 'Email is required.');
+    if (Object.values(db.users).some((u) => u.username !== me.username && (u.email || '').toLowerCase() === email)) fail(409, 'That email is already in use.');
+    me.email = email;
     save();
     return sendJson(res, 200, {});
   }
@@ -1161,7 +1256,9 @@ async function handleApi(req, res, url) {
     }
     const sticker = cleanText(body.sticker, 40);
     if (!text && !recommended && !sticker) fail(400, 'Write something first.');
-    return sendJson(res, 200, addMessage(me, friend, { text, card: recommended, sticker: sticker || null }));
+    return sendJson(res, 200, addMessage(me, friend, {
+      text, card: recommended, sticker: sticker || null, disappearAfter: body.disappearAfter !== false,
+    }));
   }
 
   if (method === 'POST' && first === 'read' && second) {
@@ -1235,6 +1332,7 @@ async function handleApi(req, res, url) {
 
 const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
+  '/reset-password': ['index.html', 'text/html; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/calls.js': ['calls.js', 'text/javascript; charset=utf-8'],
@@ -1284,6 +1382,7 @@ async function handleRequest(req, res) {
 
 function tidyUp() {
   const now = Date.now();
+  expireMessages(now);
   for (const story of db.stories.filter((s) => s.at < now - DAY)) {
     deleteFile(story.file);
     remove(db.stories, story);
@@ -1301,7 +1400,7 @@ function tidyUp() {
   save();
 }
 tidyUp();
-setInterval(tidyUp, 10 * 60 * 1000).unref();
+setInterval(tidyUp, 60 * 1000).unref();
 
 // Camera, microphone and GPS need HTTPS everywhere except on localhost.
 const { TLS_KEY, TLS_CERT } = process.env;

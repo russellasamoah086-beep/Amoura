@@ -18,6 +18,8 @@ const emptyDatabase = () => ({
   users: {},    // username -> user
   sessions: {}, // hashed token -> { username, expires }
   messages: [], // every chat message
+  chatBackgrounds: {}, // accepted background color per direct conversation
+  chatBackgroundRequests: {}, // pending mutual-consent requests per conversation
   groups: {},   // group chats and communities
   stories: [],  // 24-hour "moments"
   files: {},    // fileId -> { owner, type, purpose }
