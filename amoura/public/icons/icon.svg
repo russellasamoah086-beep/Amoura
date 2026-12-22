@@ -4,5 +4,7 @@
 <g transform="translate(256 256) scale(1) translate(-256 -256)">
 <rect x="96" y="112" width="320" height="240" rx="72" fill="#f4eef8"/>
 <path d="M168 340 L168 428 L268 346 Z" fill="#f4eef8"/>
-<path d="M256 300 C190 252 170 216 190 186 C208 160 244 168 256 196 C268 168 304 160 322 186 C342 216 322 252 256 300 Z" fill="#ff8a5c"/>
+<circle cx="188" cy="232" r="24" fill="#ffb36b"/>
+<circle cx="256" cy="232" r="24" fill="#7a5496"/>
+<circle cx="324" cy="232" r="24" fill="#ff8a5c"/>
 </g></svg>
