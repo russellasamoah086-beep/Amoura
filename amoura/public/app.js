@@ -1,0 +1,1028 @@
+'use strict';
+
+// Everything you see on screen. Text from other people is only ever inserted as
+// plain text (never as HTML), so nobody can sneak code into your page.
+
+const clientId = Array.from(crypto.getRandomValues(new Uint8Array(12)), (n) => n.toString(16).padStart(2, '0')).join('');
+
+let state = null;      // what the server last told us about "me"
+let view = 'chats';    // chats | friends | nearby | moments | me | profile
+let chatWith = null;   // username of the open conversation
+let profileName = null;
+let messages = [];     // messages of the open conversation
+let stream = null;     // live event stream
+let chatParts = null;  // pieces of the open chat we update in place
+let recorder = null;   // active voice-note recording
+let shownOnce = null;  // temporary URL of a view-once picture
+let drafts = {};       // unsaved edits on "My profile", kept across redraws
+let installPrompt = null; // the browser's "install this app" offer, when it makes one
+
+// ------------------------------------------------------------ tiny helpers ---
+
+// h('div', { class: 'x', onclick: fn }, 'text', otherNode)
+function h(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (key === 'class') node.className = value;
+    else if (key in node) node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
+  return node;
+}
+
+async function api(url, { method = 'GET', body, file } = {}) {
+  const headers = { 'X-Amoura': '1' };
+  let payload;
+  if (file) {
+    headers['Content-Type'] = file.type || 'application/octet-stream';
+    payload = file;
+  } else if (body) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const response = await fetch(url, { method, headers, body: payload });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    if (response.status === 401 && state) signedOut();
+    throw new Error(data.error || 'Something went wrong.');
+  }
+  return data;
+}
+
+let toastTimer;
+function toast(text) {
+  const box = document.getElementById('toast');
+  box.textContent = text;
+  box.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { box.hidden = true; }, 4000);
+}
+
+// Runs an action and shows any problem to the person instead of failing quietly.
+const attempt = (action) => async (...args) => {
+  try { await action(...args); } catch (error) { toast(error.message); }
+};
+
+const post = (url, body = {}) => api(url, { method: 'POST', body });
+const btn = (label, action, cls = '', title = '') =>
+  h('button', { type: 'button', class: cls, title, onclick: attempt(action) }, label);
+
+function avatar(person, big = false) {
+  return h('div', { class: big ? 'avatar big' : 'avatar' },
+    person.avatar
+      ? h('img', { src: person.avatar, alt: '' })
+      : h('div', { class: 'initial' }, (Array.from(person.name)[0] || '?').toUpperCase()),
+    h('span', {
+      class: `dot ${person.online ? 'online' : 'offline'}`,
+      title: person.online ? 'Online' : 'Offline',
+      'data-presence': person.username,
+    }));
+}
+
+function personRow(person, subtitle, actions = [], onclick = () => openProfile(person.username)) {
+  return h('div', {
+    class: `person clickable${view === 'chats' && chatWith === person.username ? ' selected' : ''}`,
+    onclick,
+  },
+    avatar(person),
+    h('div', { class: 'grow' },
+      h('div', {}, h('strong', {}, person.name)),
+      h('div', { class: 'muted' }, subtitle || `@${person.username}`)),
+    h('div', { class: 'row', onclick: (e) => e.stopPropagation() }, actions));
+}
+
+function mediaElement(url, type, { zoom = true } = {}) {
+  if (type.startsWith('video/')) return h('video', { src: url, controls: true, playsInline: true, preload: 'metadata' });
+  if (type.startsWith('audio/')) return h('audio', { src: url, controls: true, preload: 'metadata' });
+  return h('img', {
+    src: url, alt: 'Shared picture', class: zoom ? 'zoom' : '',
+    onclick: zoom ? () => openModal(h('img', { src: url, alt: 'Shared picture' })) : () => {},
+  });
+}
+
+// Opens the file chooser and uploads whatever the person picks.
+function pickFile(accept, getParams) {
+  const input = h('input', { type: 'file', accept });
+  input.onchange = attempt(async () => {
+    const file = input.files[0];
+    if (!file) return;
+    const params = getParams();
+    if (!params) return;
+    toast('Uploading…');
+    await api(`/api/upload?${new URLSearchParams(params)}`, { method: 'POST', file });
+    toast('Uploaded');
+    if (params.purpose !== 'message') await refresh();
+  });
+  input.click();
+}
+
+function openModal(...content) {
+  const layer = document.getElementById('modal-layer');
+  layer.replaceChildren(h('div', { class: 'modal' }, content, h('p', {}), btn('Close', closeModal)));
+  layer.hidden = false;
+}
+
+function closeModal() {
+  const layer = document.getElementById('modal-layer');
+  layer.replaceChildren();
+  layer.hidden = true;
+  if (shownOnce) URL.revokeObjectURL(shownOnce);
+  shownOnce = null;
+}
+
+const friendOf = (username) => state.friends.find((f) => f.username === username);
+const friendDo = async (username, action) => {
+  await post(`/api/friends/${username}`, { action });
+  if (action === 'request') toast('Friend request sent');
+  await refresh();
+};
+
+// ---------------------------------------------------------------- sign in ---
+
+function showCard(...content) {
+  document.getElementById('root').replaceChildren(h('div', { class: 'welcome' }, content));
+}
+
+function renderWelcome(mode = 'signin') {
+  if (mode === 'forgot') return renderForgot();
+  const joining = mode === 'join';
+  const username = h('input', { name: 'username', required: true, maxLength: 20, autocomplete: 'username' });
+  const name = h('input', { name: 'name', maxLength: 40 });
+  const email = h('input', { name: 'email', type: 'email', maxLength: 120, autocomplete: 'email', placeholder: 'you@gmail.com' });
+  const password = h('input', {
+    type: 'password', required: true, minLength: joining ? 8 : 1,
+    autocomplete: joining ? 'new-password' : 'current-password',
+  });
+  const adult = h('input', { type: 'checkbox', required: joining });
+
+  const form = h('form', {
+    onsubmit: attempt(async (event) => {
+      event.preventDefault();
+      await post(joining ? '/api/register' : '/api/login', {
+        username: username.value, name: name.value, email: email.value,
+        password: password.value, adult: adult.checked,
+      });
+      await start();
+    }),
+  },
+    h('label', {}, joining ? 'Pick a username (others search for this)' : 'Username', username),
+    joining && h('label', {}, 'Display name', name),
+    joining && h('label', {}, 'Email, only used to reset your password (optional)', email),
+    h('label', {}, 'Password', password),
+    joining && h('label', { class: 'check' }, adult, 'I am 18 or older'),
+    h('button', { type: 'submit', class: 'primary' }, joining ? 'Create account' : 'Sign in'));
+
+  showCard(
+    h('h1', {}, 'Amoura'),
+    h('p', { class: 'muted' }, 'Chat, call and share a little about yourself.'),
+    form,
+    !joining && btn('Forgot your password?', () => renderWelcome('forgot'), 'quiet'),
+    btn(joining ? 'I already have an account' : 'New here? Create an account', () => renderWelcome(joining ? 'signin' : 'join'), 'quiet'));
+}
+
+function renderForgot() {
+  const username = h('input', { required: true, maxLength: 20, autocomplete: 'username' });
+  const form = h('form', {
+    onsubmit: attempt(async (event) => {
+      event.preventDefault();
+      const { message } = await post('/api/forgot', { username: username.value });
+      form.replaceChildren(h('p', {}, message), btn('Back to sign in', () => renderWelcome(), 'primary'));
+    }),
+  },
+    h('label', {}, 'Your username', username),
+    h('button', { type: 'submit', class: 'primary' }, 'Email me a reset link'));
+  showCard(
+    h('h1', {}, 'Reset password'),
+    h('p', { class: 'muted' }, 'We will send a link to the recovery email saved on your account.'),
+    form,
+    btn('Back to sign in', () => renderWelcome(), 'quiet'));
+}
+
+function renderReset(token) {
+  const password = h('input', { type: 'password', required: true, minLength: 8, autocomplete: 'new-password' });
+  const form = h('form', {
+    onsubmit: attempt(async (event) => {
+      event.preventDefault();
+      await post('/api/reset', { token, password: password.value });
+      history.replaceState(null, '', location.pathname);
+      renderWelcome();
+      toast('Password changed. Please sign in.');
+    }),
+  },
+    h('label', {}, 'New password (at least 8 characters)', password),
+    h('button', { type: 'submit', class: 'primary' }, 'Save new password'));
+  showCard(h('h1', {}, 'Choose a new password'), form);
+}
+
+function renderOffline() {
+  showCard(
+    h('h1', {}, 'Amoura'),
+    h('p', {}, 'You seem to be offline.'),
+    h('p', { class: 'muted' }, 'Check your connection and try again.'),
+    btn('Try again', start, 'primary'));
+}
+
+function signedOut() {
+  stream?.close();
+  stream = null;
+  Calls.hangUp();
+  closeModal();
+  stopRecording(false);
+  state = null;
+  drafts = {};
+  chatWith = null;
+  chatParts = null;
+  view = 'chats';
+  renderWelcome();
+}
+
+// ------------------------------------------------------------- app frame ---
+
+function render() {
+  stopRecording(false); // leaving a screen cancels a recording, so nothing is sent by surprise
+  const unread = state.friends.reduce((sum, f) => sum + f.unread, 0);
+  const tab = (id, label, count) => h('button', {
+    class: view === id ? 'active' : '',
+    onclick: () => { view = id; chatWith = null; render(); },
+  }, label, count ? h('span', { class: 'badge' }, String(count)) : null);
+
+  const main = h('main', {});
+  document.getElementById('root').replaceChildren(h('div', { class: 'shell' },
+    h('nav', {},
+      h('div', { class: 'brand' }, 'Amoura'),
+      tab('chats', 'Chats', unread),
+      tab('friends', 'Friends', state.incoming.length),
+      tab('nearby', 'Nearby'),
+      tab('moments', 'Moments'),
+      tab('me', 'My profile'),
+      state.me.admin ? tab('admin', 'Admin', state.openReports) : null),
+    main));
+
+  chatParts = null;
+  const views = { chats: renderChats, friends: renderFriends, nearby: renderNearby, moments: renderMoments, me: renderMe, profile: renderProfile, admin: renderAdmin };
+  attempt(views[view])(main);
+}
+
+// Re-reads data and redraws, without wiping a half-typed message.
+let refreshCount = 0;
+async function refresh() {
+  const mine = ++refreshCount;
+  const fresh = await api('/api/state');
+  if (mine !== refreshCount || !state) return; // a newer refresh is on its way
+  state = fresh;
+
+  if (chatWith && !friendOf(chatWith)) chatWith = null;
+  if (view === 'chats' && chatWith && chatParts) {
+    chatParts.list.replaceChildren(...chatListRows());
+    return updateBadges();
+  }
+  // Don't redraw a page while someone is typing in it.
+  if (document.activeElement?.matches('main input, main textarea, main select')) return updateBadges();
+  // Leave search results on screen, and don't cut off a video that is playing.
+  const playing = [...document.querySelectorAll('main video, main audio')].some((el) => !el.paused);
+  if (view === 'nearby' || playing) return updateBadges();
+  render();
+}
+
+function updateBadges() {
+  const counts = [state.friends.reduce((sum, f) => sum + f.unread, 0), state.incoming.length];
+  document.querySelectorAll('nav button').forEach((button, index) => {
+    if (index > 1) return;
+    button.querySelector('.badge')?.remove();
+    if (counts[index]) button.append(h('span', { class: 'badge' }, String(counts[index])));
+  });
+}
+
+// ------------------------------------------------------------------ chats ---
+
+function preview(m) {
+  if (!m) return 'Say hello';
+  if (m.deleted) return 'Message unsent';
+  if (m.viewOnce) return m.opened ? 'Opened' : 'View-once media';
+  if (m.card) return `Shared @${m.card.username}`;
+  if (m.media) {
+    if (m.media.voice) return 'Voice note';
+    return m.media.type.startsWith('video/') ? 'Video' : 'Photo';
+  }
+  return m.text;
+}
+
+function chatListRows() {
+  if (!state.friends.length) {
+    return [h('p', { class: 'empty' }, 'No chats yet. Find people under Friends, or send them your username.')];
+  }
+  return [...state.friends]
+    .sort((a, b) => (b.last?.at || 0) - (a.last?.at || 0))
+    .map((f) => personRow(f, preview(f.last),
+      f.unread ? [h('span', { class: 'badge' }, String(f.unread))] : [],
+      () => openChat(f.username)));
+}
+
+function openChat(username) {
+  view = 'chats';
+  chatWith = username;
+  messages = [];
+  render();
+}
+
+async function renderChats(main) {
+  const list = h('div', { class: 'chat-list' }, chatListRows());
+  const chat = h('section', { class: 'chat' });
+  main.append(h('div', { class: chatWith ? 'chat-layout open' : 'chat-layout' }, list, chat));
+
+  const friend = chatWith && friendOf(chatWith);
+  if (!friend) return chat.append(h('p', { class: 'empty' }, 'Choose a friend to start chatting.'));
+
+  const who = friend.username;
+  const feed = h('div', { class: 'messages' });
+  const typing = h('div', { class: 'typing' });
+  const viewOnce = h('input', { type: 'checkbox' });
+  let lastTypingPing = 0;
+
+  const input = h('textarea', {
+    placeholder: 'Message…', maxLength: 4000, 'aria-label': 'Message',
+    oninput: () => {
+      if (Date.now() - lastTypingPing > 2000) {
+        lastTypingPing = Date.now();
+        post(`/api/typing/${who}`).catch(() => {});
+      }
+    },
+    onkeydown: (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        sendText();
+      }
+    },
+  });
+
+  const sendText = attempt(async () => {
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    try {
+      await post(`/api/messages/${who}`, { text });
+    } catch (error) {
+      input.value = text; // give the words back if sending failed
+      throw error;
+    }
+  });
+
+  chat.append(
+    h('header', {},
+      btn('←', () => { chatWith = null; render(); }, 'quiet back', 'Back to chats'),
+      avatar(friend),
+      h('div', { class: 'grow' }, h('strong', { class: 'clickable', onclick: () => openProfile(who) }, friend.name)),
+      btn('📞', () => Calls.start(who, 'audio'), '', 'Voice call'),
+      btn('🎥', () => Calls.start(who, 'video'), '', 'Video call')),
+    feed,
+    typing,
+    h('div', { class: 'composer' },
+      btn('📎', () => pickFile('image/*,video/*', () => ({ purpose: 'message', to: who, viewOnce: viewOnce.checked ? '1' : '0' })), '', 'Send a photo or video'),
+      h('label', { class: 'check', title: 'The next photo or video can be opened one time' }, viewOnce, '1×'),
+      btn('🎤', (e) => toggleRecording(who, e.target), '', 'Record a voice note'),
+      h('div', { class: 'grow' }, input),
+      btn('Send', sendText, 'primary')));
+
+  chatParts = { list, feed, typing, username: who };
+  const loaded = await api(`/api/messages/${who}`);
+  if (chatParts?.feed !== feed) return; // the person moved on while we loaded
+  // Keep anything that arrived live while the history was loading.
+  const known = new Set(loaded.messages.map((m) => m.id));
+  messages = [...loaded.messages, ...messages.filter((m) => !known.has(m.id))];
+  drawMessages(true);
+  markRead();
+}
+
+function drawMessages(forceBottom = false) {
+  const { feed } = chatParts;
+  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  feed.replaceChildren(...messages.map(bubble));
+  if (!messages.length) feed.append(h('p', { class: 'empty' }, 'No messages yet.'));
+  if (forceBottom || nearBottom) {
+    feed.scrollTop = feed.scrollHeight;
+    // Pictures change the height once they load.
+    feed.querySelectorAll('img').forEach((img) => img.addEventListener('load', () => { feed.scrollTop = feed.scrollHeight; }));
+  }
+}
+
+// Only adds or swaps one bubble, so playing audio and video isn't interrupted.
+function upsertMessage(message) {
+  const index = messages.findIndex((m) => m.id === message.id);
+  if (index === -1) messages.push(message);
+  else messages[index] = message;
+  if (!chatParts) return;
+
+  const { feed } = chatParts;
+  const old = feed.querySelector(`[data-id="${message.id}"]`);
+  if (old) return old.replaceWith(bubble(message));
+  feed.querySelector('.empty')?.remove();
+  feed.append(bubble(message));
+  feed.scrollTop = feed.scrollHeight;
+  feed.lastElementChild.querySelector('img')?.addEventListener('load', () => { feed.scrollTop = feed.scrollHeight; });
+}
+
+function bubble(m) {
+  const mine = m.from === state.me.username;
+  const content = [];
+
+  if (m.deleted) {
+    content.push(h('em', { class: 'muted' }, 'Message unsent'));
+  } else if (m.viewOnce) {
+    if (m.opened) content.push(h('em', { class: 'muted' }, 'View-once · opened'));
+    else if (mine) content.push(h('em', {}, 'View-once · sent'));
+    else content.push(btn('👁 Open once', () => openOnce(m.id), 'primary'));
+  } else if (m.media) {
+    content.push(mediaElement(m.media.url, m.media.type));
+  }
+  if (m.text) content.push(h('div', { class: 'text' }, m.text));
+  if (m.card) {
+    content.push(personRow(m.card,
+      m.card.username === state.me.username ? 'That is you' : `@${m.card.username} · recommended`));
+  }
+
+  const picker = h('span', { class: 'picker', hidden: true },
+    state.reactions.map((emoji) => btn(emoji, () => post(`/api/message/${m.id}/react`, { emoji }), 'quiet')));
+
+  const time = new Date(m.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return h('div', { class: mine ? 'bubble mine' : 'bubble', 'data-id': m.id },
+    content,
+    h('div', { class: 'meta' },
+      h('span', {}, Object.values(m.reactions).join(' ')),
+      h('span', {}, time),
+      mine && h('span', { title: m.read ? 'Read' : 'Sent' }, m.read ? '✓✓ Read' : '✓'),
+      !m.deleted && btn('React', () => { picker.hidden = !picker.hidden; }, 'quiet'),
+      !mine && !m.deleted && btn('Report', () => reportDialog(m.from, m.id), 'quiet'),
+      mine && !m.deleted && btn('Unsend', () => api(`/api/message/${m.id}`, { method: 'DELETE' }), 'quiet')),
+    picker);
+}
+
+async function openOnce(id) {
+  const response = await fetch(`/api/message/${id}/open`, { method: 'POST', headers: { 'X-Amoura': '1' } });
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Could not open it.');
+  const blob = await response.blob();
+  closeModal();
+  shownOnce = URL.createObjectURL(blob);
+  openModal(mediaElement(shownOnce, blob.type, { zoom: false }),
+    h('p', { class: 'muted' }, 'This disappears when you close it.'));
+}
+
+function markRead() {
+  const friend = chatParts && friendOf(chatParts.username);
+  if (!friend || document.hidden) return;
+  if (messages.some((m) => m.from === friend.username && !m.read)) {
+    post(`/api/read/${friend.username}`).then(refresh).catch(() => {});
+  }
+}
+
+// ------------------------------------------------------------ voice notes ---
+
+async function toggleRecording(to, button) {
+  if (recorder) return stopRecording(true);
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    throw new Error('Voice notes need HTTPS (or localhost) and a modern browser.');
+  }
+  const audio = await navigator.mediaDevices.getUserMedia({ audio: true });
+  if (!chatParts || chatParts.username !== to || recorder) return audio.getTracks().forEach((t) => t.stop());
+
+  const media = new MediaRecorder(audio);
+  const chunks = [];
+  const session = { media, send: false };
+  media.ondataavailable = (e) => chunks.push(e.data);
+  media.onstop = attempt(async () => {
+    clearTimeout(session.limit);
+    audio.getTracks().forEach((t) => t.stop());
+    if (recorder === session) recorder = null;
+    button.textContent = '🎤';
+    button.classList.remove('recording');
+    if (!session.send) return;
+    const blob = new Blob(chunks, { type: (media.mimeType || 'audio/webm').split(';')[0] });
+    await api(`/api/upload?${new URLSearchParams({ purpose: 'message', to })}`, { method: 'POST', file: blob });
+  });
+  session.limit = setTimeout(() => stopRecording(true), 3 * 60 * 1000);
+  recorder = session;
+  media.start();
+  button.textContent = '⏹';
+  button.classList.add('recording');
+  toast('Recording… tap ⏹ to send. Leaving the chat cancels it.');
+}
+
+function stopRecording(send) {
+  if (!recorder) return;
+  recorder.send = send;
+  if (recorder.media.state !== 'inactive') recorder.media.stop();
+  recorder = null;
+}
+
+// ---------------------------------------------------------------- friends ---
+
+function inviteLink(username) {
+  return `${location.origin}/#u/${username}`;
+}
+
+async function shareProfile(username) {
+  const text = `Find me on Amoura: @${username}`;
+  const url = inviteLink(username);
+  if (navigator.share) {
+    await navigator.share({ title: 'Amoura', text, url }).catch(() => {});
+  } else if (navigator.clipboard) {
+    await navigator.clipboard.writeText(`${text} ${url}`);
+    toast('Copied. Paste it anywhere.');
+  } else {
+    openModal(h('p', {}, 'Copy this link:'), h('input', { value: url, readOnly: true }));
+  }
+}
+
+function recommend(username) {
+  const others = state.friends.filter((f) => f.username !== username);
+  if (!others.length) return toast('Add more friends to recommend this profile to.');
+  openModal(h('h3', {}, `Recommend @${username} to…`), others.map((f) => personRow(f, null, [], attempt(async () => {
+    await post(`/api/messages/${f.username}`, { recommend: username });
+    closeModal();
+    toast(`Sent to ${f.name}`);
+  }))));
+}
+
+function relationButtons(person) {
+  const u = person.username;
+  const map = {
+    none: [btn('Add friend', () => friendDo(u, 'request'), 'primary')],
+    outgoing: [btn('Cancel request', () => friendDo(u, 'cancel'))],
+    incoming: [btn('Accept', () => friendDo(u, 'accept'), 'primary'), btn('Decline', () => friendDo(u, 'decline'))],
+    friend: [btn('Message', () => openChat(u), 'primary')],
+    self: [],
+  };
+  return map[person.relationship];
+}
+
+function renderFriends(main) {
+  const results = h('div', {});
+  let searchTimer;
+  let latest = 0;
+  const search = h('input', {
+    type: 'search', placeholder: 'Search by username', 'aria-label': 'Search by username',
+    oninput: () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(attempt(async () => {
+        const mine = ++latest;
+        const q = search.value.trim();
+        const { people } = await api(`/api/users/search?q=${encodeURIComponent(q)}`);
+        if (mine !== latest) return;
+        const redraw = (p) => personRow(p, null, p.relationship === 'friend' ? relationButtons(p) : [
+          btn('View', () => openProfile(p.username))]);
+        results.replaceChildren(...people.map(redraw));
+        if (!people.length && q.length >= 2) results.append(h('p', { class: 'muted' }, 'No one found.'));
+      }), 250);
+    },
+  });
+
+  const section = (title, rows, emptyText) => h('div', { class: 'box' },
+    h('h3', {}, title), rows.length ? rows : h('p', { class: 'muted' }, emptyText));
+
+  main.append(h('div', { class: 'page' },
+    h('div', { class: 'box' },
+      h('h2', {}, 'Find people'),
+      h('p', { class: 'muted' }, `Your username is @${state.me.username}`),
+      h('p', {}, btn('Share my username', () => shareProfile(state.me.username))),
+      search, results),
+    section('Friend requests', state.incoming.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'incoming' }))), 'No new requests.'),
+    section('Sent', state.outgoing.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'outgoing' }))), 'Nothing waiting.'),
+    section('Your friends', state.friends.map((p) => personRow(p, null, relationButtons({ ...p, relationship: 'friend' }))), 'No friends added yet.'),
+    state.blocked.length ? section('Blocked', state.blocked.map((u) =>
+      h('div', { class: 'row' }, h('span', { class: 'grow' }, `@${u}`), btn('Unblock', () => friendDo(u, 'unblock')))), '') : null));
+}
+
+// ----------------------------------------------------------------- nearby ---
+
+const getPosition = () => new Promise((resolve, reject) => {
+  if (!navigator.geolocation || !window.isSecureContext) {
+    return reject(new Error('Location needs HTTPS (or localhost).'));
+  }
+  navigator.geolocation.getCurrentPosition(resolve,
+    () => reject(new Error('Could not get your location. Check the browser permission.')),
+    { timeout: 15000, maximumAge: 60000 });
+});
+
+function renderNearby(main) {
+  const results = h('div', {});
+  const sharing = h('select', {},
+    h('option', { value: 'off' }, 'Off (privacy mode)'),
+    h('option', { value: 'friends' }, 'Friends only'),
+    h('option', { value: 'everyone' }, 'Friends, and others who also chose this'));
+  sharing.value = state.me.locationSharing;
+  sharing.onchange = attempt(async () => {
+    await api('/api/me', { method: 'PATCH', body: { locationSharing: sharing.value } });
+    state.me.locationSharing = sharing.value;
+    results.replaceChildren();
+  });
+
+  const find = btn('Update my location and look around', async () => {
+    if (sharing.value === 'off') throw new Error('Choose who may see you first.');
+    results.replaceChildren(h('p', { class: 'muted' }, 'Looking…'));
+    try {
+      const { coords } = await getPosition();
+      await post('/api/location', { lat: coords.latitude, lon: coords.longitude });
+      const { people } = await api('/api/nearby');
+      results.replaceChildren(...people.map((p) => personRow(p, `@${p.username} · ${p.distance}`, relationButtons(p))));
+      if (!people.length) results.append(h('p', { class: 'muted' }, 'No one is sharing nearby right now.'));
+    } catch (error) {
+      results.replaceChildren();
+      throw error;
+    }
+  }, 'primary');
+
+  main.append(h('div', { class: 'page' },
+    h('div', { class: 'box' },
+      h('h2', {}, 'People nearby'),
+      h('p', { class: 'muted' }, 'Others only see a rough distance, never your exact spot. A shared location expires after one hour. Be careful when meeting someone you only know online.'),
+      h('label', {}, 'Who can see that I am near', sharing),
+      find),
+    h('div', { class: 'box' }, results)));
+}
+
+// ---------------------------------------------------------------- moments ---
+
+function renderMoments(main) {
+  const caption = h('input', { placeholder: 'Caption (optional)', maxLength: 200, 'aria-label': 'Caption' });
+  const tiles = state.moments.slice().reverse().map((m) => h('figure', { class: 'tile' },
+    mediaElement(m.url, m.type),
+    h('figcaption', {},
+      h('strong', {}, m.user.name),
+      h('div', {}, m.caption),
+      m.user.username === state.me.username
+        ? btn('Delete', async () => { await api(`/api/stories/${m.id}`, { method: 'DELETE' }); await refresh(); }, 'quiet')
+        : btn('Reply', () => openChat(m.user.username), 'quiet'))));
+
+  main.append(h('div', { class: 'page' },
+    h('div', { class: 'box' },
+      h('h2', {}, 'Moments'),
+      h('p', { class: 'muted' }, 'Photos and videos your friends can see for 24 hours.'),
+      caption,
+      h('p', {}),
+      btn('Add a moment', () => pickFile('image/*,video/*', () => ({ purpose: 'story', caption: caption.value })), 'primary')),
+    tiles.length ? h('div', { class: 'gallery' }, tiles) : h('p', { class: 'muted' }, 'Nothing here yet.')));
+}
+
+// --------------------------------------------------------------- profiles ---
+
+function galleryGrid(person, own) {
+  if (!person.gallery.length) return h('p', { class: 'muted' }, 'No pictures or videos yet.');
+  return h('div', { class: 'gallery' }, person.gallery.map((item) => h('figure', { class: 'tile' },
+    mediaElement(item.url, item.type),
+    h('figcaption', {},
+      h('div', {}, item.caption),
+      own
+        ? h('div', { class: 'row' }, h('span', {}, `♥ ${item.likes}`),
+            btn('Remove', async () => { await api(`/api/gallery/${item.id}`, { method: 'DELETE' }); await refresh(); }, 'quiet'))
+        : btn(`${item.liked ? '♥' : '♡'} ${item.likes}`, async () => {
+            await post(`/api/gallery/${item.id}/like`, { owner: person.username });
+            render();
+          }, 'quiet')))));
+}
+
+async function renderMe(main) {
+  const page = h('div', { class: 'page' });
+  main.append(page);
+  const mine = await api(`/api/users/${state.me.username}`);
+
+  const name = h('input', {
+    value: drafts.name ?? state.me.name, maxLength: 40,
+    oninput: () => { drafts.name = name.value; },
+  });
+  const bio = h('textarea', {
+    value: drafts.bio ?? state.me.bio, maxLength: 500, rows: 4, placeholder: 'Tell people a little about yourself',
+    oninput: () => { drafts.bio = bio.value; },
+  });
+  const visibility = h('select', {},
+    h('option', { value: 'friends' }, 'Friends only'),
+    h('option', { value: 'everyone' }, 'Everyone signed in'));
+  visibility.value = drafts.visibility ?? state.me.aboutVisibility;
+  visibility.onchange = () => { drafts.visibility = visibility.value; };
+  const caption = h('input', { placeholder: 'Caption for your next upload (optional)', maxLength: 200, 'aria-label': 'Caption' });
+
+  page.append(
+    h('div', { class: 'box row' },
+      avatar(state.me, true),
+      h('div', { class: 'grow' },
+        h('h2', {}, state.me.name),
+        h('p', { class: 'muted' }, `@${state.me.username}`),
+        h('div', { class: 'row' },
+          btn('Change profile picture', () => pickFile('image/*', () => ({ purpose: 'avatar' }))),
+          btn('Share my username', () => shareProfile(state.me.username)),
+          btn('Sign out', async () => { Calls.hangUp(); await post('/api/logout'); signedOut(); })))),
+    h('div', { class: 'box' },
+      h('h3', {}, 'About me'),
+      h('label', {}, 'Display name', name),
+      h('label', {}, 'A little about yourself', bio),
+      h('label', {}, 'Who can see my About page', visibility),
+      btn('Save', async () => {
+        await api('/api/me', { method: 'PATCH', body: { name: name.value, bio: bio.value, aboutVisibility: visibility.value } });
+        drafts = {};
+        document.activeElement.blur();
+        toast('Saved');
+        await refresh();
+      }, 'primary')),
+    h('div', { class: 'box' },
+      h('h3', {}, 'My pictures and videos'),
+      caption,
+      h('p', {}),
+      h('p', {}, btn('Add picture or video', () => pickFile('image/*,video/*', () => ({ purpose: 'gallery', caption: caption.value })))),
+      galleryGrid(mine, true)),
+    emailBox(), installBox(), deleteBox());
+}
+
+function emailBox() {
+  const email = h('input', { type: 'email', value: state.me.email, maxLength: 120, autocomplete: 'email', placeholder: 'you@gmail.com' });
+  const password = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Your current password' });
+  return h('div', { class: 'box' },
+    h('h3', {}, 'Recovery email'),
+    h('p', { class: 'muted' }, state.me.canEmail
+      ? 'Used only to send a link if you forget your password. Leave it empty to remove it.'
+      : 'Password reset emails are not switched on for this site yet, but you can save your email now.'),
+    h('label', {}, 'Email', email),
+    h('label', {}, 'Confirm with your password', password),
+    btn('Save email', async () => {
+      await post('/api/email', { email: email.value, password: password.value });
+      password.value = '';
+      toast('Email saved');
+      await refresh();
+    }, 'primary'));
+}
+
+function installBox() {
+  if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) return null;
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  return h('div', { class: 'box' },
+    h('h3', {}, 'Get the app'),
+    installPrompt
+      ? [h('p', { class: 'muted' }, 'Put Amoura on your home screen or desktop. It opens full screen like any other app.'),
+         btn('Install Amoura', async () => {
+           const offer = installPrompt;
+           installPrompt = null;
+           await offer.prompt();
+           render();
+         }, 'primary')]
+      : h('p', { class: 'muted' }, ios
+          ? 'On iPhone or iPad: open this site in Safari, tap the Share button, then "Add to Home Screen".'
+          : 'In Chrome or Edge, open the browser menu and choose "Install app" or "Add to Home screen".'));
+}
+
+function deleteBox() {
+  const password = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Your password' });
+  return h('div', { class: 'box' },
+    h('h3', {}, 'Delete my account'),
+    h('p', { class: 'muted' }, 'This permanently removes your profile, pictures, moments and every message you sent or received. It cannot be undone.'),
+    password,
+    h('p', {}),
+    btn('Delete my account forever', async () => {
+      if (!password.value) throw new Error('Type your password to confirm.');
+      if (!window.confirm('Delete your Amoura account for good? This cannot be undone.')) return;
+      await post('/api/delete-account', { password: password.value });
+      signedOut();
+      toast('Your account was deleted.');
+    }, 'danger'));
+}
+
+// ------------------------------------------------------------------- admin ---
+
+async function renderAdmin(main) {
+  const page = h('div', { class: 'page' });
+  main.append(page);
+  const { reports } = await api('/api/admin/reports');
+  const run = (path, action, question) => async () => {
+    if (question && !window.confirm(question)) return;
+    await post(path, { action });
+    await refresh();
+  };
+
+  const userButtons = (t) => t.gone ? [] : [
+    t.suspended
+      ? btn('Unsuspend', run(`/api/admin/users/${t.username}`, 'unsuspend'))
+      : btn('Suspend', run(`/api/admin/users/${t.username}`, 'suspend', `Suspend @${t.username}? They are signed out at once.`), 'danger'),
+    btn('Delete account', run(`/api/admin/users/${t.username}`, 'delete', `Permanently delete @${t.username} and everything of theirs?`), 'danger'),
+  ];
+
+  const reportBox = (r) => h('div', { class: 'box' },
+    h('div', { class: 'row' },
+      h('strong', { class: 'grow' }, r.reason),
+      r.status !== 'open' && h('span', { class: 'status-pill' }, r.status),
+      h('span', { class: 'muted' }, new Date(r.at).toLocaleString())),
+    h('p', { class: 'muted' },
+      `@${r.reporter} reported @${r.target.username}${r.target.gone ? ' (account gone)' : r.target.suspended ? ' (suspended)' : ''}`),
+    r.details ? h('p', { class: 'text' }, r.details) : null,
+    r.snapshot ? h('div', { class: 'quote' },
+      r.snapshot.text || '(no text)',
+      r.snapshot.attachment ? '\n[the message also had a photo, video or voice note]' : '') : null,
+    r.note ? h('p', { class: 'muted' }, r.note) : null,
+    h('div', { class: 'row' },
+      r.status === 'open'
+        ? [btn('Dismiss', run(`/api/admin/reports/${r.id}`, 'dismiss')), btn('Mark resolved', run(`/api/admin/reports/${r.id}`, 'resolve'))]
+        : btn('Reopen', run(`/api/admin/reports/${r.id}`, 'reopen')),
+      userButtons(r.target)));
+
+  const results = h('div', {});
+  let timer;
+  const search = h('input', {
+    type: 'search', placeholder: 'Find a user by username', 'aria-label': 'Find a user',
+    oninput: () => {
+      clearTimeout(timer);
+      timer = setTimeout(attempt(async () => {
+        const { people } = await api(`/api/admin/users?q=${encodeURIComponent(search.value.trim())}`);
+        results.replaceChildren(...people.map((p) => h('div', { class: 'person' },
+          avatar(p),
+          h('div', { class: 'grow' }, h('strong', {}, p.name), h('div', { class: 'muted' }, `@${p.username}${p.suspended ? ' · suspended' : ''}`)),
+          h('div', { class: 'row' }, userButtons(p)))));
+      }), 250);
+    },
+  });
+
+  const open = reports.filter((r) => r.status === 'open');
+  const closed = reports.filter((r) => r.status !== 'open');
+  page.append(...[
+    h('div', { class: 'box' }, h('h2', {}, 'Admin'), h('p', { class: 'muted' }, 'Only you and the other admins can see this page.'), search, results),
+    h('h3', {}, `Open reports (${open.length})`),
+    open.length ? open.map(reportBox) : h('p', { class: 'muted' }, 'Nothing waiting. Nice.'),
+    closed.length ? [h('h3', {}, 'Handled'), closed.map(reportBox)] : null,
+  ].flat(Infinity).filter(Boolean));
+}
+
+function reportDialog(username, messageId = null) {
+  const reason = h('select', {}, state.reportReasons.map((r) => h('option', { value: r }, r)));
+  const details = h('textarea', { rows: 3, maxLength: 1000, placeholder: 'What happened? (optional)' });
+  openModal(
+    h('h3', {}, `Report @${username}`),
+    messageId && h('p', { class: 'muted' }, 'The message you picked is sent to the moderators with your report.'),
+    h('label', {}, 'Reason', reason),
+    h('label', {}, 'Details', details),
+    btn('Send report', async () => {
+      await post('/api/reports', { username, reason: reason.value, details: details.value, messageId });
+      closeModal();
+      toast('Thank you. A moderator will take a look.');
+    }, 'primary'));
+}
+
+function openProfile(username) {
+  closeModal();
+  if (username === state.me.username) {
+    view = 'me';
+  } else {
+    view = 'profile';
+    profileName = username;
+  }
+  chatWith = null;
+  render();
+}
+
+async function renderProfile(main) {
+  const page = h('div', { class: 'page' });
+  main.append(page);
+  const person = await api(`/api/users/${profileName}`);
+  const u = person.username;
+
+  const confirmThen = (question, action) => async () => {
+    if (!window.confirm(question)) return;
+    await friendDo(u, action);
+  };
+
+  const status = person.online ? 'Online now'
+    : person.lastSeen ? `Offline · last seen ${new Date(person.lastSeen).toLocaleString()}` : 'Offline';
+
+  page.append(
+    h('div', { class: 'box row' },
+      avatar(person, true),
+      h('div', { class: 'grow' },
+        h('h2', {}, person.name),
+        h('p', { class: 'muted' }, `@${u} · ${status}`),
+        h('div', { class: 'row' },
+          relationButtons(person),
+          person.relationship === 'friend' && btn('📞 Call', () => Calls.start(u, 'audio')),
+          person.relationship === 'friend' && btn('🎥 Video', () => Calls.start(u, 'video')),
+          btn('Recommend', () => recommend(u)),
+          btn('Report', () => reportDialog(u), 'quiet'),
+          person.relationship === 'friend' && btn('Remove friend', confirmThen(`Remove @${u}?`, 'remove'), 'quiet'),
+          btn('Block', async () => {
+            if (!window.confirm(`Block @${u}? They will not be able to find or contact you.`)) return;
+            await post(`/api/friends/${u}`, { action: 'block' });
+            view = 'friends';
+            await refresh();
+          }, 'quiet')))),
+    person.aboutHidden
+      ? h('div', { class: 'box muted' }, 'This About page is only visible to friends.')
+      : h('div', { class: 'box' },
+          h('h3', {}, 'About'),
+          h('p', { class: 'text' }, person.bio || 'Nothing written yet.'),
+          galleryGrid(person, false)));
+}
+
+// ------------------------------------------------------------ live events ---
+
+function connect() {
+  stream?.close();
+  stream = new EventSource(`/api/events?client=${clientId}`);
+  const on = (name, handler) => stream.addEventListener(name, (e) => handler(JSON.parse(e.data)));
+
+  // After a dropped connection, catch up on anything we missed.
+  on('ready', attempt(async () => {
+    await refresh();
+    if (chatParts) {
+      const { username } = chatParts;
+      const data = await api(`/api/messages/${username}`);
+      if (chatParts?.username !== username) return;
+      data.messages.forEach((m) => {
+        const old = messages.find((x) => x.id === m.id);
+        if (!old || JSON.stringify(old) !== JSON.stringify(m)) upsertMessage(m);
+      });
+      markRead();
+    }
+  }));
+
+  on('message', (m) => {
+    const other = m.from === state.me.username ? m.to : m.from;
+    if (view === 'chats' && chatWith === other) {
+      if (m.from === other) chatParts && (chatParts.typing.textContent = '');
+      upsertMessage(m);
+      const friend = friendOf(other);
+      if (friend && m.from === other && !document.hidden) {
+        post(`/api/read/${other}`).then(refresh).catch(() => {});
+        return;
+      }
+    } else if (m.from !== state.me.username) {
+      toast(`New message from ${friendOf(m.from)?.name || m.from}`);
+    }
+    refresh().catch(() => {});
+  });
+
+  on('message-update', (m) => {
+    if (messages.some((x) => x.id === m.id)) upsertMessage(m);
+    refresh().catch(() => {});
+  });
+
+  let typingTimer;
+  on('typing', ({ from }) => {
+    if (chatParts?.username !== from) return;
+    chatParts.typing.textContent = `${friendOf(from)?.name || from} is typing…`;
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(() => { if (chatParts) chatParts.typing.textContent = ''; }, 3000);
+  });
+
+  // Flip the dots straight away, everywhere that person appears.
+  on('presence', ({ username, online }) => {
+    for (const person of [state.me, ...state.friends, ...state.incoming, ...state.outgoing]) {
+      if (person.username === username) person.online = online;
+    }
+    document.querySelectorAll(`[data-presence="${username}"]`).forEach((dot) => {
+      dot.className = `dot ${online ? 'online' : 'offline'}`;
+      dot.title = online ? 'Online' : 'Offline';
+    });
+  });
+
+  on('signedout', ({ reason }) => {
+    signedOut();
+    toast(reason || 'You were signed out.');
+  });
+  on('refresh', () => refresh().catch(() => {}));
+  on('call', (event) => Calls.onEvent(event));
+  stream.onerror = () => {
+    // The browser retries by itself. If our session is gone, go to sign in.
+    api('/api/state').catch(() => {});
+  };
+}
+
+// ------------------------------------------------------------------ start ---
+
+// Invite links look like  https://yoursite/#u/username
+function followInviteLink() {
+  const match = /^#u\/([a-z0-9_.]{3,20})$/.exec(location.hash);
+  if (!match || !state) return;
+  history.replaceState(null, '', location.pathname);
+  openProfile(match[1]);
+}
+
+async function start() {
+  // The link in a password-reset email looks like  https://yoursite/#reset/<code>
+  const reset = /^#reset\/([a-f0-9]{64})$/.exec(location.hash);
+  if (reset) return renderReset(reset[1]);
+  try {
+    state = await api('/api/state');
+  } catch (error) {
+    // A TypeError means the request never reached the server: no connection.
+    return error instanceof TypeError ? renderOffline() : renderWelcome();
+  }
+  render();
+  connect();
+  followInviteLink();
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state) markRead(); });
+window.addEventListener('hashchange', followInviteLink);
+
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault(); // we show our own button instead
+  installPrompt = event;
+});
+window.addEventListener('appinstalled', () => { installPrompt = null; });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+
+Calls.init({ api, clientId, toast, nameOf: (u) => friendOf(u)?.name || `@${u}` });
+start();

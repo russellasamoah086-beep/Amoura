@@ -1,0 +1,1204 @@
+'use strict';
+
+// Amoura server. No third-party packages: run it with `node server.js`.
+//
+// How the "live" part works:
+//   browser -> server : ordinary POST requests
+//   server -> browser : one Server-Sent Events stream per open tab
+// Voice and video go directly between the two browsers (WebRTC). The server
+// only passes along the short setup notes they need to find each other.
+
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { db, save, saveNow, newId, filePath, storeFile, deleteFile } = require('./lib/store');
+const mail = require('./lib/mail');
+
+const PORT = Number(process.env.PORT) || 3000;
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const SESSION_DAYS = 30;
+const DAY = 24 * 60 * 60 * 1000;
+const LOCATION_LIFETIME = 60 * 60 * 1000; // a shared location fades after 1 hour
+const MB = 1024 * 1024;
+const UPLOAD_LIMITS = { avatar: 5 * MB, gallery: 40 * MB, story: 40 * MB, message: 40 * MB };
+const STORAGE_PER_USER = 500 * MB;
+const REACTIONS = ['❤️', '😂', '😮', '😢', '👍', '🔥'];
+const REPORT_REASONS = [
+  'Spam or scam', 'Harassment or bullying', 'Inappropriate content',
+  'Fake profile or impersonation', 'Seems to be under 18', 'Something else',
+];
+const RESERVED_NAMES = ['admin', 'administrator', 'support', 'amoura', 'moderator', 'staff', 'help', 'root'];
+const EMAIL_PATTERN = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/;
+
+// Admins are named in the ADMIN_USERS setting, e.g. ADMIN_USERS=yourname
+const ADMINS = (process.env.ADMIN_USERS || '')
+  .split(',').map((n) => n.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
+const isAdmin = (user) => ADMINS.includes(user.username);
+
+// The address of the site, used for the link inside reset emails.
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+const RESET_LIFETIME = 60 * 60 * 1000;
+
+// ---------------------------------------------------------------- helpers ---
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const fail = (status, message) => { throw new HttpError(status, message); };
+
+const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+const findUser = (name) => (typeof name === 'string' && has(db.users, name) ? db.users[name] : null);
+const cleanText = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
+const remove = (list, item) => {
+  const at = list.indexOf(item);
+  if (at !== -1) list.splice(at, 1);
+};
+const addOnce = (list, item) => { if (!list.includes(item)) list.push(item); };
+
+const areFriends = (a, b) => a.friends.includes(b.username);
+const isBlocked = (a, b) => a.blocked.includes(b.username) || b.blocked.includes(a.username);
+
+// Looks up another person. Blocked people simply "don't exist" to each other.
+function otherUser(me, name) {
+  const user = findUser(name);
+  if (!user || user.suspended || (user !== me && isBlocked(me, user))) fail(404, 'No one by that username.');
+  return user;
+}
+
+function requireFriend(me, name) {
+  const user = otherUser(me, name);
+  if (!areFriends(me, user)) fail(403, 'You can only do that with friends.');
+  return user;
+}
+
+// ------------------------------------------------------------ live stream ---
+
+const connections = new Map(); // username -> Map(clientId -> response)
+
+const isOnline = (username) => connections.has(username);
+
+function writeEvent(res, event, data) {
+  if (res.writableEnded || res.destroyed) return; // that tab is already gone
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+// Send to every open tab of a person, or just one tab if clientId is given.
+function emit(username, event, data = {}, clientId = null) {
+  const tabs = connections.get(username);
+  if (!tabs) return;
+  for (const [id, res] of tabs) {
+    if (!clientId || id === clientId) writeEvent(res, event, data);
+  }
+}
+
+function announcePresence(username) {
+  const me = findUser(username);
+  if (!me) return;
+  const online = isOnline(username);
+  for (const name of connections.keys()) {
+    const viewer = findUser(name);
+    if (viewer && !isBlocked(viewer, me)) emit(name, 'presence', { username, online });
+  }
+}
+
+function openStream(req, res, me, clientId) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 3000\n\n');
+  res.on('error', () => {}); // a dropped connection must never take the server down
+
+  const wasOffline = !isOnline(me.username);
+  if (wasOffline) connections.set(me.username, new Map());
+  connections.get(me.username).set(clientId, res);
+  if (wasOffline) announcePresence(me.username);
+  writeEvent(res, 'ready', {});
+
+  const heartbeat = setInterval(() => {
+    if (res.writableEnded || res.destroyed) clearInterval(heartbeat);
+    else res.write(': still here\n\n');
+  }, 25000);
+
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    const tabs = connections.get(me.username);
+    if (!tabs || tabs.get(clientId) !== res) return; // already replaced
+    tabs.delete(clientId);
+    if (!tabs.size) {
+      connections.delete(me.username);
+      me.lastSeen = Date.now();
+      save();
+      announcePresence(me.username);
+    }
+    // Give a flaky connection a few seconds before hanging up its call.
+    setTimeout(() => {
+      if (!connections.get(me.username)?.has(clientId)) endCallsOfClient(me.username, clientId);
+    }, 8000);
+  });
+}
+
+// ------------------------------------------------------------------ calls ---
+
+const calls = new Map(); // callId -> call
+
+function finishCall(call, reason, exceptClient) {
+  clearTimeout(call.ringTimer);
+  calls.delete(call.id);
+  for (const side of [call.caller, call.callee]) {
+    if (side.client !== exceptClient || side.client === null) {
+      emit(side.username, 'call', { type: 'ended', callId: call.id, reason }, side.client);
+    }
+  }
+}
+
+function endCallsOfClient(username, clientId) {
+  for (const call of [...calls.values()]) {
+    const mine = [call.caller, call.callee].some((s) => s.username === username && s.client === clientId);
+    if (mine) finishCall(call, 'The connection dropped.');
+  }
+}
+
+function endCallsBetween(a, b) {
+  for (const call of [...calls.values()]) {
+    const names = [call.caller.username, call.callee.username];
+    if (names.includes(a) && names.includes(b)) finishCall(call, 'Call ended.');
+  }
+}
+
+const isBusy = (username) =>
+  [...calls.values()].some((c) => c.caller.username === username || c.callee.username === username);
+
+function handleCall(me, body) {
+  const clientId = cleanText(body.client, 64);
+  if (!connections.get(me.username)?.has(clientId)) fail(409, 'Still connecting. Try again in a moment.');
+
+  if (body.action === 'start') {
+    const friend = requireFriend(me, body.to);
+    if (!isOnline(friend.username)) fail(409, `${friend.name} is offline right now.`);
+    if (isBusy(me.username)) fail(409, 'You are already on a call.');
+    if (isBusy(friend.username)) fail(409, `${friend.name} is on another call.`);
+
+    const call = {
+      id: newId(),
+      kind: body.kind === 'video' ? 'video' : 'audio',
+      caller: { username: me.username, client: clientId },
+      callee: { username: friend.username, client: null }, // set when answered
+      answered: false,
+    };
+    call.ringTimer = setTimeout(() => finishCall(call, 'No answer.'), 45000);
+    calls.set(call.id, call);
+    emit(friend.username, 'call', { type: 'incoming', callId: call.id, from: me.username, kind: call.kind });
+    return { callId: call.id };
+  }
+
+  const call = calls.get(body.callId);
+  if (!call) fail(404, 'That call has already ended.');
+  const iAmCaller = call.caller.username === me.username && call.caller.client === clientId;
+  const iAmCallee = call.callee.username === me.username
+    && (call.callee.client === clientId || call.callee.client === null);
+  if (!iAmCaller && !iAmCallee) fail(403, 'That is not your call.');
+  const peer = iAmCaller ? call.callee : call.caller;
+
+  if (body.action === 'accept') {
+    if (!iAmCallee || call.answered) fail(409, 'This call was already answered.');
+    call.answered = true;
+    call.callee.client = clientId;
+    clearTimeout(call.ringTimer);
+    // Stop the ringing in this person's other tabs.
+    for (const id of connections.get(me.username).keys()) {
+      if (id !== clientId) emit(me.username, 'call', { type: 'ended', callId: call.id, reason: 'Answered elsewhere.' }, id);
+    }
+    emit(call.caller.username, 'call', { type: 'accepted', callId: call.id }, call.caller.client);
+  } else if (body.action === 'signal') {
+    if (!call.answered) fail(409, 'The call has not been answered yet.');
+    emit(peer.username, 'call', { type: 'signal', callId: call.id, data: body.data }, peer.client);
+  } else if (body.action === 'end') {
+    finishCall(call, 'Call ended.', clientId);
+  } else {
+    fail(400, 'Unknown call action.');
+  }
+  return {};
+}
+
+// ------------------------------------------------------- passwords & login ---
+
+const scrypt = (password, salt) =>
+  new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
+  });
+
+const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+
+function readCookie(req, name) {
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const [key, ...rest] = part.trim().split('=');
+    if (key === name) return rest.join('=');
+  }
+  return null;
+}
+
+function currentUser(req) {
+  const token = readCookie(req, 'sid');
+  if (!token) return null;
+  const session = db.sessions[sha256(token)];
+  if (!session || session.expires < Date.now()) return null;
+  const user = findUser(session.username);
+  return user && !user.suspended ? user : null;
+}
+
+function sessionCookie(req, value, maxAgeSeconds) {
+  const secure = req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https';
+  return `sid=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
+}
+
+function startSession(req, res, username) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.sessions[sha256(token)] = { username, expires: Date.now() + SESSION_DAYS * DAY };
+  save();
+  res.setHeader('Set-Cookie', sessionCookie(req, token, SESSION_DAYS * 86400));
+}
+
+// Slows down people guessing passwords or mass-creating accounts.
+const attempts = new Map();
+function rateLimit(key, max, windowMs) {
+  const now = Date.now();
+  const entry = attempts.get(key);
+  if (!entry || entry.reset < now) {
+    attempts.set(key, { count: 1, reset: now + windowMs });
+  } else if (++entry.count > max) {
+    fail(429, 'Too many tries. Please wait a few minutes.');
+  }
+}
+
+// -------------------------------------------------------- what others see ---
+
+function card(user) {
+  return {
+    username: user.username,
+    name: user.name,
+    avatar: user.avatar ? `/media/${user.avatar}` : null,
+    online: isOnline(user.username),
+  };
+}
+
+function relationship(me, other) {
+  if (me === other) return 'self';
+  if (areFriends(me, other)) return 'friend';
+  if (me.incoming.includes(other.username)) return 'incoming';
+  if (other.incoming.includes(me.username)) return 'outgoing';
+  return 'none';
+}
+
+const canSeeAbout = (viewer, owner) =>
+  viewer === owner || (!isBlocked(viewer, owner) && (owner.aboutVisibility === 'everyone' || areFriends(viewer, owner)));
+
+function profile(me, user) {
+  const visible = canSeeAbout(me, user);
+  return {
+    ...card(user),
+    relationship: relationship(me, user),
+    lastSeen: areFriends(me, user) ? user.lastSeen : null,
+    aboutHidden: !visible,
+    bio: visible ? user.bio : '',
+    gallery: visible
+      ? user.gallery.map((item) => ({
+          id: item.id,
+          url: `/media/${item.id}`,
+          type: db.files[item.id]?.type || '',
+          caption: item.caption,
+          likes: item.likes.length,
+          liked: item.likes.includes(me.username),
+        }))
+      : [],
+  };
+}
+
+function publicMessage(m) {
+  const hidden = m.viewOnce || m.deleted;
+  return {
+    id: m.id, from: m.from, to: m.to, at: m.at, read: m.read,
+    text: m.deleted ? '' : m.text,
+    media: !hidden && m.file ? { url: `/media/${m.file}`, type: m.type, voice: m.voice } : null,
+    viewOnce: Boolean(m.viewOnce) && !m.deleted,
+    opened: Boolean(m.opened),
+    card: !m.deleted && m.card && findUser(m.card) ? card(findUser(m.card)) : null,
+    reactions: m.reactions,
+    deleted: Boolean(m.deleted),
+  };
+}
+
+const between = (m, a, b) => (m.from === a && m.to === b) || (m.from === b && m.to === a);
+
+function appState(me) {
+  const friends = me.friends.map(findUser).filter((u) => u && !u.suspended).map((friend) => {
+    let last = null;
+    let unread = 0;
+    for (const m of db.messages) {
+      if (!between(m, me.username, friend.username)) continue;
+      last = m;
+      if (m.to === me.username && !m.read) unread++;
+    }
+    return { ...card(friend), unread, last: last ? publicMessage(last) : null };
+  });
+
+  const stillFresh = db.stories.filter((s) => s.at > Date.now() - DAY);
+  const moments = stillFresh
+    .filter((s) => (s.owner === me.username || me.friends.includes(s.owner)) && !findUser(s.owner)?.suspended)
+    .map((s) => ({
+      id: s.id, user: card(findUser(s.owner)), url: `/media/${s.file}`,
+      type: db.files[s.file]?.type || '', caption: s.caption, at: s.at,
+    }));
+
+  const cards = (names) => names.map(findUser).filter((u) => u && !u.suspended).map(card);
+  return {
+    me: {
+      ...card(me), bio: me.bio, aboutVisibility: me.aboutVisibility,
+      locationSharing: me.locationSharing,
+      email: me.email || '', admin: isAdmin(me), canEmail: mail.enabled && Boolean(PUBLIC_URL),
+    },
+    friends,
+    incoming: cards(me.incoming),
+    outgoing: cards(Object.values(db.users).filter((u) => u.incoming.includes(me.username) && !u.suspended).map((u) => u.username)),
+    blocked: me.blocked,
+    moments,
+    reactions: REACTIONS,
+    reportReasons: REPORT_REASONS,
+    openReports: isAdmin(me) ? db.reports.filter((r) => r.status === 'open').length : 0,
+  };
+}
+
+// ---------------------------------------------------------------- friends ---
+
+function friendAction(me, name, action) {
+  const other = findUser(name);
+  if (!other || other === me || other.suspended) fail(404, 'No one by that username.');
+  if (other.blocked.includes(me.username)) fail(404, 'No one by that username.');
+
+  const becomeFriends = () => {
+    addOnce(me.friends, other.username);
+    addOnce(other.friends, me.username);
+    remove(me.incoming, other.username);
+    remove(other.incoming, me.username);
+  };
+  const separate = () => {
+    remove(me.friends, other.username);
+    remove(other.friends, me.username);
+    remove(me.incoming, other.username);
+    remove(other.incoming, me.username);
+    endCallsBetween(me.username, other.username);
+  };
+
+  switch (action) {
+    case 'request':
+      if (me.blocked.includes(other.username)) fail(409, 'Unblock this person first.');
+      if (areFriends(me, other)) break;
+      if (me.incoming.includes(other.username)) becomeFriends(); // they asked already
+      else addOnce(other.incoming, me.username);
+      break;
+    case 'accept':
+      if (!me.incoming.includes(other.username)) fail(409, 'That request is gone.');
+      becomeFriends();
+      break;
+    case 'decline': remove(me.incoming, other.username); break;
+    case 'cancel': remove(other.incoming, me.username); break;
+    case 'remove': separate(); break;
+    case 'block': separate(); addOnce(me.blocked, other.username); break;
+    case 'unblock': remove(me.blocked, other.username); break;
+    default: fail(400, 'Unknown action.');
+  }
+  save();
+  emit(me.username, 'refresh');
+  emit(other.username, 'refresh');
+}
+
+// --------------------------------------------------------------- messages ---
+
+function addMessage(from, to, extra) {
+  const message = {
+    id: newId(), from: from.username, to: to.username, at: Date.now(),
+    text: '', file: null, type: null, voice: false, card: null,
+    viewOnce: false, opened: false, read: false, deleted: false, reactions: {},
+    ...extra,
+  };
+  db.messages.push(message);
+  save();
+  const view = publicMessage(message);
+  emit(from.username, 'message', view);
+  emit(to.username, 'message', view);
+  return view;
+}
+
+function myMessage(me, id) {
+  const m = db.messages.find((x) => x.id === id);
+  if (!m || (m.from !== me.username && m.to !== me.username)) fail(404, 'Message not found.');
+  return m;
+}
+
+function messageChanged(m) {
+  save();
+  const view = publicMessage(m);
+  emit(m.from, 'message-update', view);
+  emit(m.to, 'message-update', view);
+}
+
+// ----------------------------------------------------------------- nearby ---
+
+function kmBetween(a, b) {
+  const rad = (deg) => (deg * Math.PI) / 180;
+  const dLat = rad(b.lat - a.lat);
+  const dLon = rad(b.lon - a.lon);
+  const h = Math.sin(dLat / 2) ** 2
+    + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 12742 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+const freshLocation = (u) =>
+  !u.suspended && u.locationSharing !== 'off' && u.location && Date.now() - u.location.at < LOCATION_LIFETIME;
+
+// Only rough bands ever leave the server, never anyone's coordinates.
+function distanceLabel(km) {
+  if (km < 2) return 'within about 2 km';
+  if (km < 5) return '2 to 5 km away';
+  if (km < 10) return '5 to 10 km away';
+  if (km < 25) return '10 to 25 km away';
+  return '25 to 50 km away';
+}
+
+function nearby(me) {
+  if (!freshLocation(me)) fail(409, 'Share your location first.');
+  return Object.values(db.users)
+    .filter((u) => u !== me && !isBlocked(me, u) && freshLocation(u))
+    // Both sides have to be happy to be seen by the other.
+    .filter((u) => areFriends(me, u) || (u.locationSharing === 'everyone' && me.locationSharing === 'everyone'))
+    .map((u) => ({ user: u, km: kmBetween(me.location, u.location) }))
+    .filter((entry) => entry.km <= 50)
+    .sort((a, b) => a.km - b.km)
+    .slice(0, 50)
+    .map(({ user, km }) => ({ ...card(user), relationship: relationship(me, user), distance: distanceLabel(km) }));
+}
+
+// ---------------------------------------------------------------- uploads ---
+
+// We trust the first bytes of a file, not the name or type the browser claims.
+function sniffType(buf, claimed) {
+  const ascii = (from, to) => buf.toString('latin1', from, to);
+  const audio = claimed.startsWith('audio/');
+  if (buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (ascii(1, 4) === 'PNG') return 'image/png';
+  if (ascii(0, 4) === 'GIF8') return 'image/gif';
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'image/webp';
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WAVE') return 'audio/wav';
+  if (ascii(0, 4) === 'OggS') return 'audio/ogg';
+  if (buf.readUInt32BE(0) === 0x1a45dfa3) return audio ? 'audio/webm' : 'video/webm';
+  if (ascii(4, 8) === 'ftyp') {
+    if (/^(heic|heix|mif1|avif)/.test(ascii(8, 12))) return null; // many browsers can't show these
+    if (audio) return 'audio/mp4';
+    return ascii(8, 10) === 'qt' ? 'video/quicktime' : 'video/mp4';
+  }
+  return null;
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooBig = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        tooBig = true;
+        chunks.length = 0; // keep draining so the browser can read our answer
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    req.on('end', () => {
+      if (tooBig) reject(new HttpError(413, `That file is too big (limit ${Math.round(limit / MB)} MB).`));
+      else resolve(Buffer.concat(chunks));
+    });
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const raw = await readBody(req, 128 * 1024);
+  if (!raw.length) return {};
+  let value;
+  try {
+    value = JSON.parse(raw.toString('utf8'));
+  } catch {
+    fail(400, 'That request was not valid.');
+  }
+  return value && typeof value === 'object' ? value : {};
+}
+
+async function handleUpload(req, me, query) {
+  const purpose = query.get('purpose');
+  if (!has(UPLOAD_LIMITS, purpose)) fail(400, 'Unknown upload.');
+  rateLimit(`upload:${me.username}`, 60, 10 * 60 * 1000);
+
+  const buffer = await readBody(req, UPLOAD_LIMITS[purpose]);
+  const type = sniffType(buffer, req.headers['content-type'] || '');
+  if (!type) fail(415, 'Please use JPG, PNG, GIF, WEBP, MP4, MOV or WEBM files.');
+  const kind = type.split('/')[0];
+
+  const used = Object.entries(db.files)
+    .filter(([, f]) => f.owner === me.username)
+    .reduce((sum, [id]) => sum + (fs.statSync(filePath(id), { throwIfNoEntry: false })?.size || 0), 0);
+  if (used + buffer.length > STORAGE_PER_USER) fail(413, 'Your storage is full. Delete something first.');
+
+  const caption = cleanText(query.get('caption'), 200);
+  const keep = () => storeFile(buffer, { owner: me.username, type, purpose });
+
+  if (purpose === 'avatar') {
+    if (kind !== 'image') fail(415, 'A profile picture has to be an image.');
+    const old = me.avatar;
+    me.avatar = keep();
+    deleteFile(old);
+  } else if (purpose === 'gallery') {
+    if (kind === 'audio') fail(415, 'Add a picture or a video.');
+    if (me.gallery.length >= 30) fail(409, 'Your About page holds 30 items. Remove one first.');
+    me.gallery.unshift({ id: keep(), caption, likes: [] });
+  } else if (purpose === 'story') {
+    if (kind === 'audio') fail(415, 'Add a picture or a video.');
+    db.stories.push({ id: newId(), owner: me.username, file: keep(), caption, at: Date.now() });
+  } else {
+    const friend = requireFriend(me, query.get('to'));
+    const viewOnce = query.get('viewOnce') === '1' && kind !== 'audio';
+    addMessage(me, friend, { file: keep(), type, voice: kind === 'audio', viewOnce });
+    return {};
+  }
+
+  save();
+  emit(me.username, 'refresh');
+  me.friends.forEach((name) => emit(name, 'refresh'));
+  return {};
+}
+
+// Who is allowed to download a stored file?
+function canSeeFile(me, id) {
+  const file = db.files[id];
+  const owner = findUser(file.owner);
+  if (!owner) return false;
+  if (file.purpose === 'message') {
+    return db.messages.some((m) => m.file === id && !m.viewOnce && !m.deleted
+      && (m.from === me.username || m.to === me.username));
+  }
+  if (owner === me) return true;
+  if (isBlocked(me, owner)) return false;
+  if (file.purpose === 'avatar') return true;
+  if (file.purpose === 'gallery') return canSeeAbout(me, owner);
+  return areFriends(me, owner) && db.stories.some((s) => s.file === id && s.at > Date.now() - DAY);
+}
+
+// Sends a file, including partial ranges so videos can be scrubbed (Safari insists).
+function sendMedia(req, res, me, id) {
+  if (!has(db.files, id) || !canSeeFile(me, id)) fail(404, 'Not found.');
+  const stat = fs.statSync(filePath(id), { throwIfNoEntry: false });
+  if (!stat) fail(404, 'Not found.');
+
+  const headers = {
+    'Content-Type': db.files[id].type,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, no-cache',
+  };
+  let start = 0;
+  let end = stat.size - 1;
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (range && (range[1] || range[2])) {
+    if (range[1]) {
+      start = Number(range[1]);
+      if (range[2]) end = Math.min(end, Number(range[2]));
+    } else {
+      start = Math.max(0, stat.size - Number(range[2]));
+    }
+    if (start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+      return res.end();
+    }
+    headers['Content-Range'] = `bytes ${start}-${end}/${stat.size}`;
+  }
+  headers['Content-Length'] = end - start + 1;
+  res.writeHead(headers['Content-Range'] ? 206 : 200, headers);
+  fs.createReadStream(filePath(id), { start, end }).on('error', () => res.destroy()).pipe(res);
+}
+
+// ------------------------------------------- leaving, suspending, admins ---
+
+function cleanEmail(value) {
+  const email = cleanText(value, 120).toLowerCase();
+  if (email && !EMAIL_PATTERN.test(email)) fail(400, 'That email address does not look right.');
+  return email;
+}
+
+async function passwordMatches(user, password) {
+  const hash = await scrypt(String(password || '').slice(0, 200), user.salt);
+  return crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(user.hash));
+}
+
+function requireAdmin(me) {
+  if (!isAdmin(me)) fail(404, 'Not found.'); // regular users should not even know the page exists
+}
+
+const adminRow = (u) => ({ ...card(u), suspended: Boolean(u.suspended), createdAt: u.createdAt || null });
+
+function adminReports() {
+  return db.reports.slice(-200).reverse().map((r) => {
+    const target = findUser(r.target);
+    return {
+      id: r.id, at: r.at, reason: r.reason, details: r.details, snapshot: r.snapshot,
+      status: r.status, note: r.note, reporter: r.reporter,
+      target: target ? adminRow(target) : { username: r.target, name: r.target, gone: true },
+    };
+  });
+}
+
+function dropSessions(username) {
+  for (const [key, session] of Object.entries(db.sessions)) {
+    if (session.username === username) delete db.sessions[key];
+  }
+}
+
+function endCallsOf(username, reason) {
+  for (const call of [...calls.values()]) {
+    if (call.caller.username === username || call.callee.username === username) finishCall(call, reason);
+  }
+}
+
+// Tells every open tab of a person that they are out, then hangs up on them.
+function closeTabs(username, reason) {
+  const tabs = connections.get(username);
+  if (!tabs) return;
+  for (const [clientId, res] of [...tabs]) {
+    writeEvent(res, 'signedout', { reason });
+    tabs.delete(clientId); // so nothing else tries to write to it
+    res.end();
+  }
+  connections.delete(username);
+}
+
+function closeOpenReports(username, note) {
+  for (const report of db.reports) {
+    if (report.target === username && report.status === 'open') Object.assign(report, { status: 'resolved', note });
+  }
+}
+
+const refreshEveryone = () => { for (const name of connections.keys()) emit(name, 'refresh'); };
+
+function suspendUser(user) {
+  user.suspended = true;
+  dropSessions(user.username);
+  endCallsOf(user.username, 'Call ended.');
+  closeTabs(user.username, 'Your account has been suspended.');
+  closeOpenReports(user.username, 'Account suspended.');
+  save();
+  refreshEveryone();
+}
+
+// Removes a person and everything of theirs, including the files in their chats.
+function eraseUser(user) {
+  const name = user.username;
+  endCallsOf(name, 'The other person left Amoura.');
+
+  const kept = [];
+  for (const m of db.messages) {
+    if (m.from === name || m.to === name) deleteFile(m.file);
+    else kept.push(m);
+  }
+  db.messages = kept;
+
+  for (const story of db.stories) if (story.owner === name) deleteFile(story.file);
+  db.stories = db.stories.filter((story) => story.owner !== name);
+  deleteFile(user.avatar);
+  user.gallery.forEach((item) => deleteFile(item.id));
+  for (const [id, file] of Object.entries(db.files)) if (file.owner === name) deleteFile(id);
+
+  for (const other of Object.values(db.users)) {
+    if (other === user) continue;
+    remove(other.friends, name);
+    remove(other.incoming, name);
+    remove(other.blocked, name);
+    other.gallery.forEach((item) => remove(item.likes, name));
+  }
+  dropSessions(name);
+  for (const [key, entry] of Object.entries(db.resets)) if (entry.username === name) delete db.resets[key];
+  closeOpenReports(name, 'Account deleted.');
+
+  closeTabs(name, 'Your account was deleted.');
+  delete db.users[name];
+  saveNow();
+  refreshEveryone();
+}
+
+// Servers that help two phones reach each other. Free "STUN" servers are enough on
+// most home networks; strict networks need a "TURN" relay, which needs a login.
+let relayCache = { at: 0, servers: null };
+
+async function iceServers() {
+  const fallback = [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'stun:stun.l.google.com:19302' }];
+  const { TURN_KEY_ID, TURN_API_TOKEN, TURN_URL, TURN_USERNAME, TURN_CREDENTIAL } = process.env;
+
+  if (TURN_KEY_ID && TURN_API_TOKEN) {
+    // Cloudflare logins last 24 hours. We reuse one for 6 hours, so it never runs out mid-call.
+    if (relayCache.servers && Date.now() - relayCache.at < 6 * 60 * 60 * 1000) return relayCache.servers;
+    try {
+      const base = process.env.TURN_API_BASE || 'https://rtc.live.cloudflare.com';
+      const response = await fetch(
+        `${base}/v1/turn/keys/${encodeURIComponent(TURN_KEY_ID)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${TURN_API_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ttl: 86400 }),
+          signal: AbortSignal.timeout(8000),
+        },
+      );
+      if (!response.ok) throw new Error(`Cloudflare answered with status ${response.status}`);
+      const list = [].concat((await response.json()).iceServers || []);
+      if (!list.length) throw new Error('the answer had no servers in it');
+      relayCache = { at: Date.now(), servers: list };
+      return list;
+    } catch (error) {
+      console.error('Could not get relay logins:', error.message);
+      return relayCache.servers || fallback;
+    }
+  }
+
+  if (TURN_URL && TURN_USERNAME && TURN_CREDENTIAL) {
+    return [...fallback, {
+      urls: TURN_URL.split(',').map((u) => u.trim()), username: TURN_USERNAME, credential: TURN_CREDENTIAL,
+    }];
+  }
+  return fallback;
+}
+
+// ----------------------------------------------------------------- routes ---
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+async function handleApi(req, res, url) {
+  const parts = url.pathname.split('/').slice(2); // drop "" and "api"
+  const [first, second, third] = parts;
+  const method = req.method;
+  const ip = req.socket.remoteAddress;
+
+  // A custom header other websites cannot add without our permission.
+  if (method !== 'GET' && req.headers['x-amoura'] !== '1') fail(403, 'Request refused.');
+
+  if (method === 'POST' && first === 'register') {
+    rateLimit(`register:${ip}`, 30, 60 * 60 * 1000);
+    const body = await readJson(req);
+    const username = cleanText(body.username, 40).toLowerCase().replace(/^@/, '');
+    const name = cleanText(body.name, 40) || username;
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!/^(?=.*[a-z0-9])[a-z0-9_.]{3,20}$/.test(username)) {
+      fail(400, 'Usernames are 3 to 20 letters, numbers, dots or underscores.');
+    }
+    if (password.length < 8 || password.length > 200) fail(400, 'Use a password of at least 8 characters.');
+    if (body.adult !== true) fail(400, 'Amoura is only for people aged 18 and over.');
+    if (RESERVED_NAMES.includes(username)) fail(409, 'That username is taken.');
+    const email = cleanEmail(body.email);
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = await scrypt(password, salt);
+    // Checked after the await so two people can't grab the same name at once.
+    if (username in db.users) fail(409, 'That username is taken.');
+    db.users[username] = {
+      username, name, salt, hash, email, bio: '', avatar: null, gallery: [], createdAt: Date.now(),
+      friends: [], incoming: [], blocked: [],
+      aboutVisibility: 'friends', locationSharing: 'off', location: null,
+      lastSeen: Date.now(),
+    };
+    startSession(req, res, username);
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'login') {
+    const body = await readJson(req);
+    const username = cleanText(body.username, 40).toLowerCase().replace(/^@/, '');
+    rateLimit(`login:${ip}:${username}`, 10, 10 * 60 * 1000);
+    const user = findUser(username);
+    const hash = await scrypt(String(body.password || '').slice(0, 200), user ? user.salt : 'nobody');
+    if (!user || !crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(user.hash))) {
+      fail(401, 'Wrong username or password.');
+    }
+    if (user.suspended) fail(403, 'This account has been suspended.');
+    startSession(req, res, username);
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'forgot') {
+    rateLimit(`forgot:${ip}`, 10, 60 * 60 * 1000);
+    if (!mail.enabled || !PUBLIC_URL) fail(503, 'Password reset is not switched on for this site yet.');
+    const body = await readJson(req);
+    const username = cleanText(body.username, 40).toLowerCase().replace(/^@/, '');
+    const user = findUser(username);
+    // The answer is always the same, so nobody can use this to check who has an account.
+    const answer = { message: 'If that account has a recovery email, a reset link is on its way. It works for one hour.' };
+    try { rateLimit(`forgot-user:${username}`, 3, 60 * 60 * 1000); } catch { return sendJson(res, 200, answer); }
+    if (user && user.email && !user.suspended) {
+      for (const [key, entry] of Object.entries(db.resets)) if (entry.username === username) delete db.resets[key];
+      const token = crypto.randomBytes(32).toString('hex');
+      db.resets[sha256(token)] = { username, expires: Date.now() + RESET_LIFETIME };
+      save();
+      // Not awaited: the reply should not reveal whether an email was sent.
+      mail.send({
+        to: user.email,
+        subject: 'Reset your Amoura password',
+        text: `Hi ${user.name},\n\nSomeone asked to reset the password for @${username} on Amoura. `
+          + `If that was you, open this link within one hour:\n\n${PUBLIC_URL}/#reset/${token}\n\n`
+          + 'If it was not you, just ignore this email. Your password stays the same.\n\n- Amoura',
+      }).catch((error) => console.error('Could not send the reset email:', error.message));
+    }
+    return sendJson(res, 200, answer);
+  }
+
+  if (method === 'POST' && first === 'reset') {
+    rateLimit(`reset:${ip}`, 20, 60 * 60 * 1000);
+    const body = await readJson(req);
+    const token = typeof body.token === 'string' ? body.token : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const expired = 'This reset link has expired or was already used. Please ask for a new one.';
+    const entry = db.resets[sha256(token)];
+    if (!entry || entry.expires < Date.now() || !findUser(entry.username)) fail(400, expired);
+    if (password.length < 8 || password.length > 200) fail(400, 'Use a password of at least 8 characters.');
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = await scrypt(password, salt);
+    // Checked again after the await, so a link cannot be used twice at once.
+    if (!db.resets[sha256(token)]) fail(400, expired);
+    const user = findUser(entry.username);
+    Object.assign(user, { salt, hash });
+    for (const [key, value] of Object.entries(db.resets)) if (value.username === user.username) delete db.resets[key];
+    dropSessions(user.username); // anyone who was signed in has to sign in again
+    save();
+    return sendJson(res, 200, {});
+  }
+
+  const me = currentUser(req);
+  if (!me) fail(401, 'Please sign in.');
+
+  if (method === 'GET') {
+    if (first === 'events') return openStream(req, res, me, cleanText(url.searchParams.get('client'), 64) || newId());
+    if (first === 'state') return sendJson(res, 200, appState(me));
+    if (first === 'ice') return sendJson(res, 200, { iceServers: await iceServers() });
+    if (first === 'admin') {
+      requireAdmin(me);
+      if (second === 'reports') return sendJson(res, 200, { reports: adminReports() });
+      if (second === 'users') {
+        const q = cleanText(url.searchParams.get('q'), 20).toLowerCase().replace(/^@/, '');
+        const people = !q ? [] : Object.values(db.users).filter((u) => u.username.includes(q)).slice(0, 30).map(adminRow);
+        return sendJson(res, 200, { people });
+      }
+    }
+    if (first === 'nearby') return sendJson(res, 200, { people: nearby(me) });
+    if (first === 'users' && second === 'search') {
+      const q = cleanText(url.searchParams.get('q'), 20).toLowerCase().replace(/^@/, '');
+      const people = q.length < 2 ? [] : Object.values(db.users)
+        .filter((u) => u !== me && !u.suspended && !isBlocked(me, u) && u.username.includes(q))
+        .slice(0, 20)
+        .map((u) => ({ ...card(u), relationship: relationship(me, u) }));
+      return sendJson(res, 200, { people });
+    }
+    if (first === 'users' && second) return sendJson(res, 200, profile(me, otherUser(me, second)));
+    if (first === 'messages' && second) {
+      const friend = requireFriend(me, second);
+      const list = db.messages.filter((m) => between(m, me.username, friend.username)).slice(-200);
+      return sendJson(res, 200, { messages: list.map(publicMessage) });
+    }
+  }
+
+  if (method === 'POST' && first === 'upload') {
+    return sendJson(res, 200, await handleUpload(req, me, url.searchParams));
+  }
+
+  // View-once media: handed over a single time, then erased from the server.
+  if (method === 'POST' && first === 'message' && third === 'open') {
+    const m = myMessage(me, second);
+    if (m.to !== me.username || !m.viewOnce || m.opened || m.deleted) fail(410, 'This one can no longer be opened.');
+    const bytes = fs.readFileSync(filePath(m.file));
+    res.writeHead(200, { 'Content-Type': m.type, 'Cache-Control': 'no-store' });
+    res.end(bytes);
+    m.opened = true;
+    deleteFile(m.file);
+    m.file = null;
+    return messageChanged(m);
+  }
+
+  const body = await readJson(req);
+
+  if (method === 'POST' && first === 'reports') {
+    rateLimit(`report:${me.username}`, 10, 60 * 60 * 1000);
+    const target = findUser(body.username);
+    if (!target || target === me) fail(404, 'No one by that username.');
+    if (!REPORT_REASONS.includes(body.reason)) fail(400, 'Please choose a reason.');
+    let snapshot = null;
+    if (body.messageId) {
+      // A reported message is copied, so the evidence stays even if they unsend it.
+      const m = db.messages.find((x) => x.id === body.messageId);
+      if (!m || m.from !== target.username || m.to !== me.username) fail(404, 'Message not found.');
+      snapshot = { text: m.text.slice(0, 1000), at: m.at, attachment: Boolean(m.file) || m.viewOnce };
+    }
+    db.reports.push({
+      id: newId(), at: Date.now(), reporter: me.username, target: target.username,
+      reason: body.reason, details: cleanText(body.details, 1000), snapshot, status: 'open', note: '',
+    });
+    save();
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'email') {
+    rateLimit(`email:${me.username}`, 10, 10 * 60 * 1000);
+    if (!(await passwordMatches(me, body.password))) fail(403, 'That password is not right.');
+    me.email = cleanEmail(body.email);
+    save();
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'delete-account') {
+    rateLimit(`delete:${me.username}`, 5, 10 * 60 * 1000);
+    if (!(await passwordMatches(me, body.password))) fail(403, 'That password is not right.');
+    eraseUser(me);
+    res.setHeader('Set-Cookie', sessionCookie(req, '', 0));
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'admin') {
+    requireAdmin(me);
+    if (second === 'reports') {
+      const report = db.reports.find((r) => r.id === third);
+      const status = { dismiss: 'dismissed', resolve: 'resolved', reopen: 'open' }[body.action];
+      if (!report || !status) fail(404, 'Not found.');
+      Object.assign(report, { status, note: status === 'open' ? '' : `Handled by @${me.username}` });
+      save();
+      return sendJson(res, 200, {});
+    }
+    if (second === 'users') {
+      const target = findUser(third);
+      if (!target) fail(404, 'No one by that username.');
+      if (isAdmin(target)) fail(409, 'Admins cannot be changed here.');
+      if (body.action === 'suspend') suspendUser(target);
+      else if (body.action === 'unsuspend') target.suspended = false;
+      else if (body.action === 'delete') eraseUser(target);
+      else fail(400, 'Unknown action.');
+      save();
+      return sendJson(res, 200, {});
+    }
+  }
+
+  if (method === 'POST' && first === 'logout') {
+    delete db.sessions[sha256(readCookie(req, 'sid'))];
+    save();
+    res.setHeader('Set-Cookie', sessionCookie(req, '', 0));
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'PATCH' && first === 'me') {
+    const name = cleanText(body.name, 40);
+    if (name) me.name = name;
+    if (typeof body.bio === 'string') me.bio = cleanText(body.bio, 500);
+    if (['friends', 'everyone'].includes(body.aboutVisibility)) me.aboutVisibility = body.aboutVisibility;
+    if (['off', 'friends', 'everyone'].includes(body.locationSharing)) {
+      me.locationSharing = body.locationSharing;
+      if (me.locationSharing === 'off') me.location = null; // forget it at once
+    }
+    save();
+    emit(me.username, 'refresh');
+    me.friends.forEach((n) => emit(n, 'refresh'));
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'location') {
+    const { lat, lon } = body;
+    if (me.locationSharing === 'off') fail(409, 'Location sharing is off.');
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+      fail(400, 'That location does not look right.');
+    }
+    // Rounded to roughly 1 km before it is ever stored.
+    me.location = { lat: Math.round(lat * 100) / 100, lon: Math.round(lon * 100) / 100, at: Date.now() };
+    save();
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'friends' && second) {
+    friendAction(me, second, body.action);
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'messages' && second) {
+    const friend = requireFriend(me, second);
+    rateLimit(`message:${me.username}`, 120, 60 * 1000);
+    const text = cleanText(body.text, 4000);
+    let recommended = null;
+    if (body.recommend) {
+      const person = otherUser(me, body.recommend);
+      if (person === me || person === friend || !isBlocked(friend, person)) recommended = person.username;
+      else fail(409, 'That profile cannot be shared with them.');
+    }
+    if (!text && !recommended) fail(400, 'Write something first.');
+    return sendJson(res, 200, addMessage(me, friend, { text, card: recommended }));
+  }
+
+  if (method === 'POST' && first === 'read' && second) {
+    const friend = requireFriend(me, second);
+    const unread = db.messages.filter((m) => m.from === friend.username && m.to === me.username && !m.read);
+    unread.forEach((m) => { m.read = true; messageChanged(m); });
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'typing' && second) {
+    const friend = requireFriend(me, second);
+    emit(friend.username, 'typing', { from: me.username });
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'message' && third === 'react') {
+    const m = myMessage(me, second);
+    requireFriend(me, m.from === me.username ? m.to : m.from);
+    if (!REACTIONS.includes(body.emoji) || m.deleted) fail(400, 'Cannot react to that.');
+    if (m.reactions[me.username] === body.emoji) delete m.reactions[me.username];
+    else m.reactions[me.username] = body.emoji;
+    messageChanged(m);
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'DELETE' && first === 'message' && second) {
+    const m = myMessage(me, second);
+    if (m.from !== me.username) fail(403, 'You can only unsend your own messages.');
+    deleteFile(m.file);
+    Object.assign(m, { deleted: true, text: '', file: null, card: null, reactions: {} });
+    messageChanged(m);
+    return sendJson(res, 200, {});
+  }
+
+  if (first === 'gallery' && second) {
+    if (method === 'DELETE') {
+      const item = me.gallery.find((g) => g.id === second);
+      if (!item) fail(404, 'Not found.');
+      remove(me.gallery, item);
+      deleteFile(item.id);
+      return sendJson(res, 200, {});
+    }
+    if (method === 'POST' && third === 'like') {
+      const owner = otherUser(me, body.owner);
+      const item = canSeeAbout(me, owner) && owner.gallery.find((g) => g.id === second);
+      if (!item) fail(404, 'Not found.');
+      if (item.likes.includes(me.username)) remove(item.likes, me.username);
+      else item.likes.push(me.username);
+      save();
+      return sendJson(res, 200, {});
+    }
+  }
+
+  if (method === 'DELETE' && first === 'stories' && second) {
+    const story = db.stories.find((s) => s.id === second && s.owner === me.username);
+    if (!story) fail(404, 'Not found.');
+    remove(db.stories, story);
+    deleteFile(story.file);
+    emit(me.username, 'refresh');
+    me.friends.forEach((n) => emit(n, 'refresh'));
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'call') return sendJson(res, 200, handleCall(me, body));
+
+  fail(404, 'Not found.');
+}
+
+// ----------------------------------------------------------- static files ---
+
+const STATIC_FILES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/calls.js': ['calls.js', 'text/javascript; charset=utf-8'],
+  '/sw.js': ['sw.js', 'text/javascript; charset=utf-8'],
+  '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
+  '/icons/icon.svg': ['icons/icon.svg', 'image/svg+xml'],
+  '/icons/icon-192.png': ['icons/icon-192.png', 'image/png'],
+  '/icons/icon-512.png': ['icons/icon-512.png', 'image/png'],
+  '/icons/maskable-512.png': ['icons/maskable-512.png', 'image/png'],
+  '/icons/apple-touch-icon.png': ['icons/apple-touch-icon.png', 'image/png'],
+};
+
+async function handleRequest(req, res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy',
+    "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'");
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (req.method === 'GET' && url.pathname.startsWith('/media/')) {
+      const me = currentUser(req);
+      if (!me) fail(401, 'Please sign in.');
+      return sendMedia(req, res, me, url.pathname.slice('/media/'.length));
+    }
+    if (url.pathname === '/favicon.ico') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (req.method === 'GET' && has(STATIC_FILES, url.pathname)) {
+      const [file, type] = STATIC_FILES[url.pathname];
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+      return res.end(fs.readFileSync(path.join(PUBLIC_DIR, file)));
+    }
+    fail(404, 'Not found.');
+  } catch (error) {
+    if (!(error instanceof HttpError)) console.error(error);
+    if (res.headersSent) return res.destroy();
+    sendJson(res, error.status || 500, {
+      error: error instanceof HttpError ? error.message : 'Something went wrong on our side.',
+    });
+  }
+}
+
+// ------------------------------------------------------------ housekeeping ---
+
+function tidyUp() {
+  const now = Date.now();
+  for (const story of db.stories.filter((s) => s.at < now - DAY)) {
+    deleteFile(story.file);
+    remove(db.stories, story);
+  }
+  for (const [key, session] of Object.entries(db.sessions)) {
+    if (session.expires < now) delete db.sessions[key];
+  }
+  for (const [key, entry] of Object.entries(db.resets)) {
+    if (entry.expires < now) delete db.resets[key];
+  }
+  for (const user of Object.values(db.users)) {
+    if (user.location && now - user.location.at > LOCATION_LIFETIME) user.location = null;
+  }
+  for (const [key, entry] of attempts) if (entry.reset < now) attempts.delete(key);
+  save();
+}
+tidyUp();
+setInterval(tidyUp, 10 * 60 * 1000).unref();
+
+// Camera, microphone and GPS need HTTPS everywhere except on localhost.
+const { TLS_KEY, TLS_CERT } = process.env;
+const server = TLS_KEY && TLS_CERT
+  ? https.createServer({ key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT) }, handleRequest)
+  : http.createServer(handleRequest);
+
+server.listen(PORT, () => {
+  console.log(`Amoura is running at ${TLS_KEY && TLS_CERT ? 'https' : 'http'}://localhost:${PORT}`);
+});
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    saveNow();
+    process.exit(0);
+  });
+}

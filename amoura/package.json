@@ -1,0 +1,15 @@
+{
+  "name": "amoura",
+  "version": "1.0.0",
+  "description": "A browser chat and interaction hub: live messages, profiles, calls and nearby friends.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "nodemailer": "^10.6.10"
+  }
+}
