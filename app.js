@@ -9,6 +9,8 @@ let state = null;      // what the server last told us about "me"
 let view = 'chats';    // chats | friends | nearby | moments | me | profile
 let chatWith = null;
 let groupWith = null;   // username of the open conversation
+let showArchivedChats = false;
+let showArchivedGroups = false;
 let profileName = null;
 let messages = [];     // messages of the open conversation
 let stream = null;     // live event stream
@@ -214,7 +216,7 @@ function pickFile(accept, getParams) {
   input.onchange = attempt(async () => {
     const file = input.files[0];
     if (!file) return;
-    const params = getParams();
+    const params = getParams(file);
     if (!params) return;
     toast('Uploading…');
     await api(`/api/upload?${new URLSearchParams(params)}`, { method: 'POST', file });
@@ -327,25 +329,30 @@ function renderWelcome(mode = 'signin') {
 
 function renderForgot() {
   const username = h('input', { required: true, maxLength: 20, autocomplete: 'username' });
+  const email = h('input', { type: 'email', required: true, maxLength: 120, autocomplete: 'email', placeholder: 'you@gmail.com' });
   const form = h('form', {
     onsubmit: attempt(async (event) => {
       event.preventDefault();
-      const { message } = await post('/api/forgot-password', { username: username.value });
+      const { message } = await post('/api/forgot-password', { username: username.value, email: email.value });
       const normalizedUsername = username.value.trim().toLowerCase().replace(/^@/, '');
       history.pushState(null, '', `/reset-password?username=${encodeURIComponent(normalizedUsername)}`);
-      renderResetCode(normalizedUsername, message);
+      renderResetCode(normalizedUsername, message, email.value.trim());
     }),
   },
     h('label', {}, 'Your username', username),
+    h('label', {}, 'Recovery email / Gmail address', email),
     h('button', { type: 'submit', class: 'primary' }, 'Email me a reset code'));
   showCard(
     h('h1', {}, 'Reset password'),
-    h('p', { class: 'muted' }, 'We will send a six-digit code to the recovery email saved on your profile. If you created your account before recovery email was required, sign in with your email address to save it first.'),
+    h('p', { class: 'muted' }, 'Enter the email saved to your username. If they match, we will send the reset code to that address. If you created your account before recovery email was required, sign in with your email address to save it first.'),
     form,
     btn('Back to sign in', () => renderWelcome(), 'quiet'));
 }
 
-function renderResetCode(username, message = '') {
+function renderResetCode(username, message = '', recipient = '') {
+  const deliveryMessage = recipient
+    ? `If the username and email match, the code will be sent to ${recipient}. It expires in one hour; check your inbox and spam folder.`
+    : message || `Enter the six-digit code sent to the recovery email for @${username}. It expires in one hour.`;
   const code = h('input', {
     required: true, inputMode: 'numeric', pattern: '[0-9]{6}', maxLength: 6,
     autocomplete: 'one-time-code', placeholder: '6-digit code',
@@ -368,7 +375,7 @@ function renderResetCode(username, message = '') {
     h('button', { type: 'submit', class: 'primary' }, 'Reset password'));
   showCard(
     h('h1', {}, 'Verify and reset password'),
-    h('p', { class: 'muted' }, message || `Enter the six-digit code sent to the recovery email for @${username}. It expires in one hour.`),
+    h('p', { class: 'muted' }, deliveryMessage),
     form,
     btn('Back to sign in', () => { history.replaceState(null, '', '/'); renderWelcome(); }, 'quiet'));
 }
@@ -404,6 +411,7 @@ function signedOut() {
   stream?.close();
   stream = null;
   Calls.hangUp();
+  GroupCalls.leave().catch(() => {});
   closeModal();
   stopRecording(false);
   state = null;
@@ -455,7 +463,22 @@ async function refresh() {
   if (chatWith && !friendOf(chatWith)) chatWith = null;
   if (view === 'groups' && groupWith && chatParts) { return updateGroupChat(); }
   if (view === 'chats' && chatWith && chatParts) {
-    chatParts.list.replaceChildren(...chatListRows());
+    const current = chatParts;
+    const tools = chatParts.list.querySelector('.chat-list-tools');
+    chatParts.list.replaceChildren(tools, ...chatListRows());
+    const data = await api(`/api/messages/${chatWith}`);
+    if (chatParts !== current) return;
+    messages = data.messages;
+    chatParts.settings = data.settings || chatParts.settings;
+    chatParts.titleNode.textContent = chatParts.settings.title || chatParts.defaultTitle;
+    const friend = friendOf(chatWith);
+    if (friend) {
+      const nextAvatar = avatar({ ...friend, avatar: chatParts.settings.image || friend.avatar });
+      chatParts.avatarNode.replaceWith(nextAvatar);
+      chatParts.avatarNode = nextAvatar;
+    }
+    updatePinnedBanner(data.pinnedMessage || null, data.settings?.pinnedMessageId);
+    drawMessages();
     return updateBadges();
   }
   // Don't redraw a page while someone is typing in it.
@@ -493,7 +516,9 @@ function chatListRows() {
   if (!state.friends.length) {
     return [h('p', { class: 'empty' }, 'No chats yet. Find people under Friends, or send them your username.')];
   }
-  return [...state.friends]
+  const visible = state.friends.filter((friend) => Boolean(friend.chat?.archived) === showArchivedChats);
+  if (!visible.length) return [h('p', { class: 'empty' }, showArchivedChats ? 'No archived chats.' : 'No active chats.')];
+  return [...visible]
     .sort((a, b) => Number(Boolean(b.important)) - Number(Boolean(a.important))
       || (b.last?.at || 0) - (a.last?.at || 0))
     .map((f) => personRow(f, `${f.important ? '★ Important · ' : ''}${preview(f.last)}`,
@@ -507,6 +532,135 @@ function openChat(username) {
   shownBackgroundRequest = null;
   messages = [];
   render();
+}
+
+document.addEventListener('pointerdown', (event) => {
+  document.querySelectorAll('.chat-options-menu:not([hidden])').forEach((menu) => {
+    if (!menu.parentElement.contains(event.target)) menu.hidden = true;
+  });
+});
+
+function savedChatOptionOrder() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('amoura-chat-option-order') || '[]');
+    return Array.isArray(saved) ? saved : [];
+  } catch { return []; }
+}
+
+function chatOptionsMenu(scope, id, displayName) {
+  const settingsUrl = `/api/chat-settings/${scope}/${encodeURIComponent(id)}`;
+  const actions = [
+    { id: 'search', label: 'Search in chat', run: () => chatParts?.searchInput?.focus() },
+    { id: 'archive', label: 'Archive / unarchive', run: async () => {
+      const response = await post(settingsUrl, { action: 'archive', value: !chatParts?.settings?.archived });
+      if (chatParts) chatParts.settings = response.settings;
+      await refresh();
+    } },
+    { id: 'mute', label: 'Mute / unmute notifications', run: async () => {
+      const response = await post(settingsUrl, { action: 'mute', value: !chatParts?.settings?.muted });
+      if (chatParts) chatParts.settings = response.settings;
+      await refresh();
+    } },
+    { id: 'rename', label: 'Rename chat', run: () => renameChat(settingsUrl, displayName) },
+    { id: 'image', label: 'Set chat image', run: () => pickFile('image/*', (file) => ({
+      purpose: 'chat-image', name: file.name, ...(scope === 'group' ? { group: id } : { to: id }),
+    })) },
+    { id: 'clear', label: 'Clear chat', run: async () => {
+      if (!window.confirm('Clear this chat from your view? The other person’s history will not be deleted.')) return;
+      await post(settingsUrl, { action: 'clear' });
+      messages = [];
+      updatePinnedBanner(null, null);
+      drawMessages();
+      await refresh();
+    } },
+    { id: 'export', label: 'Export chat', run: exportCurrentChat },
+    { id: 'schedule', label: 'Schedule a message', run: () => scheduleChatMessage(scope, id) },
+    ...(scope === 'direct' ? [
+      { id: 'report', label: 'Report person', run: () => reportDialog(id) },
+      { id: 'block', label: 'Block person', run: async () => {
+        if (!window.confirm(`Block @${id}? They will not be able to find or contact you.`)) return;
+        await post(`/api/friends/${id}`, { action: 'block' });
+        chatWith = null;
+        view = 'friends';
+        await refresh();
+      } },
+    ] : [
+      { id: 'voice', label: 'Start group voice chat', run: () => GroupCalls.join(id, displayName) },
+    ]),
+  ];
+  const menu = h('div', { class: 'chat-options-menu', hidden: true });
+  const order = savedChatOptionOrder();
+  const sorted = () => actions.slice().sort((a, b) => {
+    const ai = order.indexOf(a.id);
+    const bi = order.indexOf(b.id);
+    return (ai < 0 ? 999 : ai) - (bi < 0 ? 999 : bi);
+  });
+  const drawMenu = () => {
+    const ordered = sorted();
+    menu.replaceChildren(...ordered.map((action, index) => h('div', { class: 'chat-option-row' },
+      btn(action.label, action.run, 'quiet'),
+      h('span', { class: 'chat-option-move' },
+        btn('↑', () => moveAction(action.id, -1), 'quiet', 'Move action up'),
+        btn('↓', () => moveAction(action.id, 1), 'quiet', 'Move action down')))));
+  };
+  const moveAction = (idToMove, direction) => {
+    const ordered = sorted().map((action) => action.id);
+    const index = ordered.indexOf(idToMove);
+    const next = index + direction;
+    if (next < 0 || next >= ordered.length) return;
+    [ordered[index], ordered[next]] = [ordered[next], ordered[index]];
+    try { localStorage.setItem('amoura-chat-option-order', JSON.stringify(ordered)); } catch (error) {
+      console.warn('Could not save chat menu order:', error.name);
+    }
+    order.splice(0, order.length, ...ordered);
+    drawMenu();
+  };
+  drawMenu();
+  const toggle = h('button', {
+    type: 'button', class: 'chat-options-toggle', title: 'Chat options', 'aria-label': 'Chat options',
+    onclick: () => { menu.hidden = !menu.hidden; },
+  }, '⋯');
+  return h('div', { class: 'chat-options' }, toggle, menu);
+}
+
+function renameChat(settingsUrl, currentName) {
+  const title = h('input', { value: currentName || '', maxLength: 48, placeholder: 'Chat name' });
+  openModal(
+    h('h2', {}, 'Rename chat'),
+    h('p', { class: 'muted' }, 'This name is only shown in your account.'),
+    h('label', {}, 'Chat name', title),
+    btn('Save name', attempt(async () => {
+      await post(settingsUrl, { action: 'rename', value: title.value });
+      closeModal();
+      await refresh();
+    }), 'primary'));
+}
+
+function scheduleChatMessage(scope, id) {
+  const text = h('textarea', { maxLength: 4000, placeholder: 'Message to send later' });
+  const when = h('input', { type: 'datetime-local', required: true });
+  const minimum = new Date(Date.now() + 60 * 1000);
+  minimum.setSeconds(0, 0);
+  when.min = new Date(minimum.getTime() - minimum.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  openModal(
+    h('h2', {}, 'Schedule message'),
+    h('label', {}, 'Message', text),
+    h('label', {}, 'Send at', when),
+    btn('Schedule', attempt(async () => {
+      const url = scope === 'group' ? `/api/groups/${id}/schedule` : `/api/messages/${id}/schedule`;
+      await post(url, { text: text.value, scheduledAt: new Date(when.value).toISOString() });
+      closeModal();
+      toast('Message scheduled');
+    }), 'primary'));
+}
+
+function exportCurrentChat() {
+  const records = messages.map((message) =>
+    `${new Date(message.at).toISOString()}  ${message.from === state.me.username ? 'You' : `@${message.from}`}: ${message.text || (message.media ? `[${message.media.type || 'attachment'}]` : '[message]')}`);
+  const blob = new Blob([records.join('\n')], { type: 'text/plain;charset=utf-8' });
+  const link = h('a', { href: URL.createObjectURL(blob), download: `amoura-chat-${Date.now()}.txt` });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 function openShareMenu(who, disappearAfterControl) {
@@ -545,7 +699,13 @@ function openStickerMaker(who, groupId = null, disappearAfterControl = null) {
 }
 
 async function renderChats(main) {
-  const list = h('div', { class: 'chat-list' }, chatListRows());
+  const list = h('div', { class: 'chat-list' },
+    h('div', { class: 'chat-list-tools' },
+      btn(showArchivedChats ? '← Active chats' : 'Archived chats', () => {
+        showArchivedChats = !showArchivedChats;
+        render();
+      }, 'quiet')),
+    ...chatListRows());
   const chat = h('section', { class: 'chat' });
   main.append(h('div', { class: chatWith ? 'chat-layout open' : 'chat-layout' }, list, chat));
 
@@ -554,6 +714,14 @@ async function renderChats(main) {
 
   const who = friend.username;
   const feed = h('div', { class: 'messages' });
+  const searchInput = h('input', {
+    type: 'search', class: 'chat-search', placeholder: 'Search messages…', 'aria-label': 'Search messages',
+    oninput: () => drawMessages(),
+  });
+  const pinnedBanner = h('div', { class: 'pinned-message', hidden: true });
+  const initialSettings = friend.chat || {};
+  const chatAvatar = avatar({ ...friend, avatar: initialSettings.image || friend.avatar });
+  const chatTitle = h('strong', { class: 'clickable', onclick: () => openProfile(who) }, initialSettings.title || friend.name);
   const typing = h('div', { class: 'typing' });
   const disappearAfter = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Disappear after 24 hours' });
   let lastTypingPing = 0;
@@ -589,12 +757,13 @@ async function renderChats(main) {
   chat.append(
     h('header', {},
       btn('←', () => { chatWith = null; render(); }, 'quiet back', 'Back to chats'),
-      avatar(friend),
-      h('div', { class: 'grow' }, h('strong', { class: 'clickable', onclick: () => openProfile(who) }, friend.name)),
+      chatAvatar,
+      h('div', { class: 'grow' }, chatTitle),
       btn('◐', () => suggestChatBackground(who), 'quiet', 'Suggest a chat background (both people must agree)'),
       btn('◖', () => Calls.start(who, 'audio'), 'call-action', 'Start a voice call'),
-      btn('▣', () => Calls.start(who, 'video'), 'call-action', 'Start a video call')),
-    feed,
+      btn('▣', () => Calls.start(who, 'video'), 'call-action', 'Start a video call'),
+      chatOptionsMenu('direct', who, initialSettings.title || friend.name)),
+    searchInput, pinnedBanner, feed,
     typing,
     h('div', { class: 'composer' },
       btn('＋', () => openShareMenu(who, disappearAfter), 'attach-action', 'Open sharing options'),
@@ -603,16 +772,44 @@ async function renderChats(main) {
       h('label', { class: 'message-expiry', title: 'Checked messages disappear after 24 hours; unchecked messages are kept.' }, disappearAfter, '24h'),
       btn('Send', sendText, 'primary')));
 
-  chatParts = { list, feed, typing, username: who };
+  chatParts = {
+    list, feed, typing, username: who, settings: initialSettings, searchInput, pinnedBanner,
+    scope: 'direct', id: who, avatarNode: chatAvatar, titleNode: chatTitle, defaultTitle: friend.name,
+  };
   const loaded = await api(`/api/messages/${who}`);
   if (chatParts?.feed !== feed) return; // the person moved on while we loaded
   // Keep anything that arrived live while the history was loading.
   const known = new Set(loaded.messages.map((m) => m.id));
   messages = [...loaded.messages, ...messages.filter((m) => !known.has(m.id))];
   feed.style.backgroundColor = loaded.background || '';
+  chatParts.settings = loaded.settings || initialSettings;
+  updatePinnedBanner(loaded.pinnedMessage || null, loaded.settings?.pinnedMessageId);
   drawMessages(true);
   if (loaded.backgroundRequest) showBackgroundRequest(loaded.backgroundRequest);
   markRead();
+}
+
+function updatePinnedBanner(message, messageId) {
+  if (!chatParts?.pinnedBanner) return;
+  chatParts.settings.pinnedMessageId = messageId || null;
+  chatParts.pinnedMessage = message;
+  const banner = chatParts.pinnedBanner;
+  banner.hidden = !message;
+  if (!message) return banner.replaceChildren();
+  banner.replaceChildren(
+    h('strong', {}, 'Pinned'),
+    h('span', {}, message.text || (message.media ? '[Attachment]' : '[Message]')),
+    btn('Unpin', () => pinMessage(message), 'quiet'));
+}
+
+async function pinMessage(message) {
+  if (!chatParts) return;
+  const { scope, id, settings } = chatParts;
+  const messageId = settings.pinnedMessageId === message.id ? null : message.id;
+  const response = await post(`/api/chat-settings/${scope}/${encodeURIComponent(id)}`, { action: 'pin', messageId });
+  const pinned = messageId ? messages.find((item) => item.id === messageId) : null;
+  updatePinnedBanner(pinned || null, response.pinnedMessageId);
+  drawMessages();
 }
 
 function suggestChatBackground(username) {
@@ -656,8 +853,12 @@ function showBackgroundRequest(request) {
 function drawMessages(forceBottom = false) {
   const { feed } = chatParts;
   const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
-  feed.replaceChildren(...messages.map(bubble));
+  const query = chatParts.searchInput?.value.trim().toLowerCase() || '';
+  const visible = query ? messages.filter((message) =>
+    [message.text, message.from, message.media?.type].filter(Boolean).join(' ').toLowerCase().includes(query)) : messages;
+  feed.replaceChildren(...visible.map(bubble));
   if (!messages.length) feed.append(h('p', { class: 'empty' }, 'No messages yet.'));
+  else if (query && !visible.length) feed.append(h('p', { class: 'empty' }, 'No messages match that search.'));
   if (forceBottom || nearBottom) {
     feed.scrollTop = feed.scrollHeight;
     // Pictures change the height once they load.
@@ -673,6 +874,7 @@ function upsertMessage(message) {
   if (!chatParts) return;
 
   const { feed } = chatParts;
+  if (chatParts.searchInput?.value) return drawMessages();
   const old = feed.querySelector(`[data-id="${message.id}"]`);
   if (old) return old.replaceWith(bubble(message));
   feed.querySelector('.empty')?.remove();
@@ -715,6 +917,8 @@ function bubble(m) {
       m.edited && h('span', { class: 'edited-tag' }, 'edited'),
       mine && h('span', { title: m.read ? 'Read' : 'Sent' }, m.read ? '✓✓ Read' : '✓'),
       !m.deleted && btn('React', () => { picker.hidden = !picker.hidden; }, 'quiet'),
+      !m.deleted && btn(chatParts?.settings?.pinnedMessageId === m.id ? 'Unpin' : 'Pin',
+        () => pinMessage(m), 'quiet'),
       !mine && !m.deleted && btn('Report', () => reportDialog(m.from, m.id), 'quiet'),
       mine && !m.deleted && !m.media && !m.sticker && btn('Edit', () => editMessage(m), 'quiet'),
       mine && !m.deleted && btn('Unsend', () => api(`/api/message/${m.id}`, { method: 'DELETE' }), 'quiet')),
@@ -726,7 +930,11 @@ function editMessage(message) {
   openModal(h('h2', {}, 'Edit message'), field,
     btn('Cancel', closeModal, 'quiet'),
     btn('Save changes', attempt(async () => {
-      await api(`/api/message/${message.id}`, { method: 'PUT', body: JSON.stringify({ text: field.value }) });
+      const { message: updated } = await api(`/api/message/${message.id}`, {
+        method: 'PUT',
+        body: { text: field.value },
+      });
+      upsertMessage(updated);
       closeModal();
     }), 'primary'));
 }
@@ -929,6 +1137,13 @@ function renderNearby(main) {
 
 function renderMoments(main) {
   const caption = h('input', { placeholder: 'Caption (optional)', maxLength: 200, 'aria-label': 'Caption' });
+  const glowColor = h('select', { 'aria-label': 'Profile glow color' },
+    ...CHAT_BACKGROUNDS.map(([name, color]) => h('option', { value: color }, name)));
+  glowColor.value = CHAT_BACKGROUNDS[1][1];
+  const glowPreview = h('span', { class: 'moment-glow-dot', 'aria-hidden': 'true' });
+  const updateGlowPreview = () => glowPreview.style.setProperty('--moment-color', glowColor.value);
+  updateGlowPreview();
+  glowColor.addEventListener('change', updateGlowPreview);
   const tiles = state.moments.slice().reverse().map((m) => h('figure', { class: 'tile' },
     mediaElement(m.url, m.type),
     h('figcaption', {},
@@ -943,9 +1158,14 @@ function renderMoments(main) {
       h('h2', {}, 'Moments'),
       h('p', { class: 'muted' }, 'Photos and videos your friends can see for 24 hours.'),
       caption,
+      h('label', { class: 'moment-color-picker' },
+        'Profile glow color', glowColor, glowPreview),
       h('p', {}),
-      btn('Add a moment', () => pickFile('image/*,video/*', () => ({ purpose: 'story', caption: caption.value })), 'primary')),
-    tiles.length ? h('div', { class: 'gallery' }, tiles) : h('p', { class: 'muted' }, 'Nothing here yet.')));
+      btn('Add a moment', () => pickFile('image/*,video/*', () => ({
+        purpose: 'story', caption: caption.value, color: glowColor.value,
+      })), 'primary')),
+    tiles.length ? h('div', { class: 'gallery' }, tiles) : h('p', { class: 'muted' }, 'Nothing here yet.'),
+    liveMediaGrid(state.me, true)));
 }
 
 // --------------------------------------------------------------- profiles ---
@@ -963,6 +1183,70 @@ function galleryGrid(person, own) {
             await post(`/api/gallery/${item.id}/like`, { owner: person.username });
             render();
           }, 'quiet')))));
+}
+
+function liveMediaGrid(person, own) {
+  const items = person.liveMedia || [];
+  const categories = [
+    ['Images', (item) => item.kind === 'image'],
+    ['Videos', (item) => item.kind === 'video'],
+    ['Audio', (item) => item.kind === 'audio'],
+    ['Links', (item) => item.kind === 'link'],
+    ['Documents & files', (item) => item.kind === 'file'],
+  ];
+  const content = categories.map(([title, matches]) => {
+    const selected = items.filter(matches);
+    if (!selected.length) return null;
+    return h('section', { class: 'live-media-category' },
+      h('h4', {}, title),
+      h('div', { class: 'live-media-grid' }, selected.map((item) => {
+        let preview;
+        if (item.kind === 'link' || item.kind === 'file') {
+          preview = h('a', {
+            class: 'live-media-file',
+            href: item.url,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            ...(item.kind === 'file' ? { download: item.title } : {}),
+          }, h('span', { 'aria-hidden': 'true' }, item.kind === 'link' ? '↗' : '▤'), item.title);
+        } else {
+          preview = mediaElement(item.url, item.type, { zoom: false });
+        }
+        return h('article', { class: 'live-media-item' },
+          preview,
+          h('div', { class: 'live-media-caption' },
+            h('span', {}, item.kind === 'link' ? item.title : item.title),
+            own && btn('Remove', async () => {
+              await api(`/api/live-media/${item.id}`, { method: 'DELETE' });
+              await refresh();
+            }, 'quiet')));
+      })));
+  });
+  const section = h('div', { class: 'box live-media' },
+    h('h3', {}, 'Live Media'),
+    h('p', { class: 'muted' }, own
+      ? 'Keep your videos, links, documents and files together on your profile.'
+      : `Videos, links, documents and files shared on ${person.name}'s profile.`),
+    own && h('div', { class: 'row' },
+      btn('＋ Add files', () => pickFile('*/*', (file) => ({ purpose: 'live-media', name: file.name })), 'primary'),
+      btn('＋ Add link', () => addLiveMediaLink())),
+    ...content.filter(Boolean));
+  if (!content.some(Boolean)) section.append(h('p', { class: 'muted' }, 'Nothing in Live Media yet.'));
+  return section;
+}
+
+function addLiveMediaLink() {
+  const title = h('input', { maxLength: 100, placeholder: 'A name for this link (optional)' });
+  const url = h('input', { type: 'url', maxLength: 2048, placeholder: 'https://…', required: true });
+  openModal(
+    h('h2', {}, 'Add a link to Live Media'),
+    h('label', {}, 'Link name', title),
+    h('label', {}, 'Web address', url),
+    btn('Save link', attempt(async () => {
+      await post('/api/live-media/link', { title: title.value, url: url.value });
+      closeModal();
+      await refresh();
+    }), 'primary'));
 }
 
 async function renderMe(main) {
@@ -996,6 +1280,7 @@ async function renderMe(main) {
           btn('Share my username', () => shareProfile(state.me.username)),
           btn('Sign out', async () => {
             Calls.hangUp();
+            await GroupCalls.leave();
             await removePushSubscription();
             await post('/api/logout');
             signedOut();
@@ -1168,6 +1453,8 @@ function maybePromptForNotifications() {
 function notifyMessage(message, groupTitle = null, target = {}) {
   const sender = message.from === state.me.username ? message.to : message.from;
   const friend = friendOf(sender);
+  const group = target.groupId && state.groups?.find((item) => item.id === target.groupId);
+  if (target.groupId ? group?.chat?.muted : friend?.chat?.muted) return;
   const important = Boolean(friend?.important);
   if (vibrationEnabled() && (important || document.hidden || chatWith !== sender)) {
     navigator.vibrate?.(important ? [110, 70, 110, 70, 220] : [140]);
@@ -1310,6 +1597,9 @@ async function renderProfile(main) {
   main.append(page);
   const person = await api(`/api/users/${profileName}`);
   const u = person.username;
+  const latestMoment = state.moments
+    .filter((moment) => moment.user.username === u)
+    .sort((a, b) => b.at - a.at)[0];
 
   const confirmThen = (question, action) => async () => {
     if (!window.confirm(question)) return;
@@ -1344,6 +1634,13 @@ async function renderProfile(main) {
           h('h3', {}, 'About'),
           h('p', { class: 'text' }, person.bio || 'Nothing written yet.'),
           galleryGrid(person, false)));
+
+  if (latestMoment) {
+    const dot = h('span', { class: 'moment-glow-dot', 'aria-hidden': 'true' });
+    dot.style.setProperty('--moment-color', latestMoment.color || CHAT_BACKGROUNDS[1][1]);
+    page.append(h('div', { class: 'moment-profile-indicator', role: 'status' },
+      dot, `${person.name} has a new moment`));
+  }
 }
 
 // ------------------------------------------------------------ live events ---
@@ -1436,6 +1733,7 @@ function connect() {
   });
   on('refresh', () => refresh().catch(() => {}));
   on('call', (event) => Calls.onEvent(event));
+  on('group-call', (event) => GroupCalls.onEvent(event));
   stream.onerror = () => {
     // The browser retries by itself. If our session is gone, go to sign in.
     api('/api/state').catch(() => {});
@@ -1504,24 +1802,32 @@ window.addEventListener('appinstalled', () => {
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 Calls.init({ api, clientId, toast, nameOf: (u) => friendOf(u)?.name || `@${u}` });
+GroupCalls.init({ api, clientId, toast, selfName: () => state?.me?.name || 'You' });
 start();
 function openGroup(id) { view = 'groups'; groupWith = id; chatWith = null; render(); }
 
 async function renderGroups(main) {
-  const groups = state.groups || [];
+  const groups = (state.groups || []).filter((group) => Boolean(group.chat?.archived) === showArchivedGroups);
   const top = h('div', { class: 'groups-heading' },
     h('div', {}, h('h1', {}, 'Your circles'), h('p', { class: 'muted' }, 'Private groups and open communities, all in one place.')),
+    btn(showArchivedGroups ? '← Active groups' : 'Archived groups', () => {
+      showArchivedGroups = !showArchivedGroups;
+      render();
+    }, 'quiet'),
     btn('＋ Create', () => createGroup('group'), 'primary'),
     btn('✧ Community', () => createGroup('community')),
     btn('Explore', () => exploreCommunities(), 'quiet'));
   const grid = h('div', { class: 'community-grid' },
     ...groups.map((g) => h('button', { class: 'community-card', onclick: () => openGroup(g.id) },
       h('div', { class: 'community-symbol' }, g.kind === 'community' ? '✧' : '◈'),
-      h('strong', {}, g.name),
+      h('strong', {}, g.chat?.title || g.name),
       h('span', {}, `${g.members} members · ${g.kind === 'community' ? 'Community' : 'Group'}`),
       h('small', {}, g.description || 'A space to connect.'))));
   main.append(h('section', { class: 'page groups-page' }, top,
-    groups.length ? grid : h('div', { class: 'empty-community' }, h('div', {}, '◈'), h('h2', {}, 'Your next circle starts here'), h('p', {}, 'Create a close friends group or start a community around something you love.'))));
+    groups.length ? grid : h('div', { class: 'empty-community' },
+      h('div', {}, '◈'),
+      h('h2', {}, showArchivedGroups ? 'No archived groups' : 'Your next circle starts here'),
+      h('p', {}, showArchivedGroups ? 'Archived circles will appear here.' : 'Create a close friends group or start a community around something you love.'))));
   if (groupWith) await renderGroupChat(main, groupWith);
 }
 
@@ -1559,6 +1865,15 @@ async function renderGroupChat(main, id) {
   if (!group) return;
   const section = h('section', { class: 'group-chat' });
   const feed = h('div', { class: 'messages group-messages' });
+  const searchInput = h('input', {
+    type: 'search', class: 'chat-search', placeholder: 'Search messages…', 'aria-label': 'Search messages',
+    oninput: () => drawMessages(),
+  });
+  const pinnedBanner = h('div', { class: 'pinned-message', hidden: true });
+  const groupTitle = h('strong', {}, group.chat?.title || group.name);
+  let groupImage = group.chat?.image
+    ? h('img', { class: 'community-image', src: group.chat.image, alt: '' })
+    : h('div', { class: 'community-symbol small' }, group.kind === 'community' ? '✧' : '◈');
   const input = h('textarea', { placeholder: `Message ${group.name}…`, maxLength: 4000 });
   const disappearAfter = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Disappear after 24 hours' });
   const send = attempt(async () => {
@@ -1567,17 +1882,24 @@ async function renderGroupChat(main, id) {
     await post(`/api/groups/${id}/messages`, { text, disappearAfter: disappearAfter.checked });
   });
   section.append(h('header', {}, btn('←', () => { groupWith = null; render(); }, 'quiet'),
-    h('div', { class: 'community-symbol small' }, group.kind === 'community' ? '✧' : '◈'),
-    h('div', { class: 'grow' }, h('strong', {}, group.name), h('small', {}, `${group.members} members`)),
-    btn('＋ Sticker', () => openStickerMaker(null, id, disappearAfter), 'quiet')),
-    feed, h('div', { class: 'composer' }, input,
+    groupImage,
+    h('div', { class: 'grow' }, groupTitle, h('small', {}, `${group.members} members`)),
+    btn('＋ Sticker', () => openStickerMaker(null, id, disappearAfter), 'quiet'),
+    chatOptionsMenu('group', id, group.chat?.title || group.name)),
+    searchInput, pinnedBanner, feed, h('div', { class: 'composer' }, input,
       h('label', { class: 'message-expiry', title: 'Checked messages disappear after 24 hours; unchecked messages are kept.' }, disappearAfter, '24h'),
       btn('Send', send, 'primary')));
   main.append(section);
-  chatParts = { feed, username: null, groupId: id };
+  chatParts = {
+    feed, username: null, groupId: id, id, scope: 'group',
+    settings: group.chat || {}, searchInput, pinnedBanner, titleNode: groupTitle,
+    imageNode: groupImage, defaultTitle: group.name,
+  };
   const loaded = await api(`/api/groups/${id}/messages`);
   if (chatParts?.groupId !== id) return;
   messages = loaded.messages;
+  chatParts.settings = loaded.settings || group.chat || {};
+  updatePinnedBanner(loaded.pinnedMessage || null, loaded.settings?.pinnedMessageId);
   drawMessages(true);
 }
 
@@ -1585,7 +1907,21 @@ async function updateGroupChat() {
   if (!chatParts?.groupId) return;
   const id = chatParts.groupId;
   const data = await api(`/api/groups/${id}/messages`);
-  if (chatParts?.groupId === id) { messages = data.messages; drawMessages(); }
+  if (chatParts?.groupId === id) {
+    messages = data.messages;
+    chatParts.settings = data.settings || chatParts.settings;
+    const group = (state.groups || []).find((item) => item.id === id);
+    if (group) {
+      chatParts.titleNode.textContent = chatParts.settings.title || group.name;
+      const nextImage = group.chat?.image
+        ? h('img', { class: 'community-image', src: group.chat.image, alt: '' })
+        : h('div', { class: 'community-symbol small' }, group.kind === 'community' ? '✧' : '◈');
+      chatParts.imageNode.replaceWith(nextImage);
+      chatParts.imageNode = nextImage;
+    }
+    updatePinnedBanner(data.pinnedMessage || null, data.settings?.pinnedMessageId);
+    drawMessages();
+  }
 }
 
 

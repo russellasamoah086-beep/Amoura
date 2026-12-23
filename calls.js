@@ -156,6 +156,7 @@ const Calls = (() => {
 
   async function start(username, kind) {
     if (call) return helpers.toast('Finish your current call first.');
+    if (GroupCalls.active()) return helpers.toast('Leave the group voice chat first.');
     const mine = { kind, peer: username, remote: new MediaStream(), candidates: [], id: null };
     call = mine;
     try {
@@ -245,11 +246,204 @@ const Calls = (() => {
     init(options) { helpers = options; },
     start,
     hangUp,
+    isActive() { return Boolean(call); },
     onEvent(event) {
       queue = queue.then(() => handle(event)).catch((error) => {
         console.error(error);
         helpers.toast('The call ran into a problem.');
         hangUp();
+      });
+    },
+  };
+})();
+
+const GroupCalls = (() => {
+  const BACKUP_SERVERS = [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'stun:stun.l.google.com:19302' }];
+  let room = null;
+  let helpers = null;
+  let queue = Promise.resolve();
+  const layer = () => document.getElementById('call-layer');
+
+  function send(action, extra = {}) {
+    return helpers.api('/api/group-call', {
+      method: 'POST',
+      body: { action, client: helpers.clientId, groupId: room.id, ...extra },
+    });
+  }
+
+  function button(text, action, className = '') {
+    const element = document.createElement('button');
+    element.textContent = text;
+    element.className = className;
+    element.addEventListener('click', action);
+    return element;
+  }
+
+  function render() {
+    if (!room) return;
+    const box = document.createElement('div');
+    box.className = 'call group-call';
+    const heading = document.createElement('h2');
+    heading.textContent = `Voice chat · ${room.name}`;
+    const status = document.createElement('p');
+    status.className = 'muted';
+    status.textContent = `${room.peers.size + 1} participant${room.peers.size ? 's' : ''}`;
+    const participants = document.createElement('div');
+    participants.className = 'group-call-participants';
+    const names = [helpers.selfName(), ...room.peers.keys()];
+    for (const name of names) {
+      const item = document.createElement('span');
+      item.className = 'status-pill';
+      item.textContent = name;
+      participants.append(item);
+    }
+    const audio = [];
+    for (const peer of room.peers.values()) {
+      const player = document.createElement('audio');
+      player.autoplay = true;
+      player.srcObject = peer.remote;
+      audio.push(player);
+    }
+    const mute = button(room.muted ? 'Unmute' : 'Mute', () => {
+      room.muted = !room.muted;
+      room.local.getAudioTracks().forEach((track) => { track.enabled = !room.muted; });
+      render();
+    });
+    const leaveButton = button('Leave voice chat', () => leave(), 'danger');
+    box.append(heading, status, participants, ...audio, mute, leaveButton);
+    layer().replaceChildren(box);
+    layer().hidden = false;
+  }
+
+  async function iceServers() {
+    try {
+      const { iceServers: configured } = await helpers.api('/api/ice');
+      if (Array.isArray(configured) && configured.length) return configured;
+    } catch { /* fall back to public STUN servers */ }
+    return BACKUP_SERVERS;
+  }
+
+  async function signal(username, data) {
+    await send('signal', { to: username, data });
+  }
+
+  async function createPeer(username, offerer) {
+    const current = room;
+    if (!current || current.peers.has(username)) return current?.peers.get(username);
+    const servers = await iceServers();
+    if (room !== current) return null;
+    const pc = new RTCPeerConnection({ iceServers: servers });
+    const peer = { pc, remote: new MediaStream(), candidates: [], outbox: Promise.resolve() };
+    current.peers.set(username, peer);
+    current.local.getAudioTracks().forEach((track) => pc.addTrack(track, current.local));
+    pc.ontrack = (event) => {
+      peer.remote.addTrack(event.track);
+      render();
+    };
+    pc.onicecandidate = (event) => {
+      if (!event.candidate) return;
+      peer.outbox = peer.outbox.then(() => signal(username, { candidate: event.candidate })).catch((error) => {
+        helpers.toast(error.message);
+      });
+    };
+    pc.onconnectionstatechange = () => {
+      if (room !== current) return;
+      if (pc.connectionState === 'failed') {
+        removePeer(username);
+        helpers.toast(`Could not connect to ${username}. A TURN relay may be needed on these networks.`);
+      }
+    };
+    render();
+    if (offerer) {
+      await pc.setLocalDescription(await pc.createOffer());
+      await signal(username, { description: pc.localDescription });
+    }
+    return peer;
+  }
+
+  function removePeer(username) {
+    const peer = room?.peers.get(username);
+    if (!peer) return;
+    peer.pc.close();
+    room.peers.delete(username);
+    render();
+  }
+
+  async function addCandidates(peer) {
+    for (const candidate of peer.candidates.splice(0)) await peer.pc.addIceCandidate(candidate).catch(() => {});
+  }
+
+  async function join(groupId, name) {
+    if (room) return helpers.toast('Leave the current group voice chat first.');
+    if (Calls.isActive()) return helpers.toast('Finish your current call first.');
+    if (!navigator.mediaDevices?.getUserMedia) return helpers.toast('Voice chats need HTTPS and a supported browser.');
+    const current = { id: groupId, name, local: null, peers: new Map(), muted: false };
+    room = current;
+    try {
+      current.local = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      if (room !== current) return current.local.getTracks().forEach((track) => track.stop());
+      render();
+      const { participants } = await send('join');
+      if (room !== current) return;
+      for (const username of participants) await createPeer(username, true);
+    } catch (error) {
+      helpers.toast(error.message);
+      await leave();
+    }
+  }
+
+  async function leave() {
+    const current = room;
+    if (!current) return;
+    room = null;
+    current.local?.getTracks().forEach((track) => track.stop());
+    for (const peer of current.peers.values()) peer.pc.close();
+    current.peers.clear();
+    layer().replaceChildren();
+    layer().hidden = true;
+    await helpers.api('/api/group-call', {
+      method: 'POST',
+      body: { action: 'leave', client: helpers.clientId, groupId: current.id },
+    }).catch(() => {});
+  }
+
+  async function handle(event) {
+    if (!room || event.groupId !== room.id) return;
+    if (event.type === 'leave') {
+      removePeer(event.username);
+      return;
+    }
+    if (event.type === 'join') {
+      render();
+      return;
+    }
+    if (event.type !== 'signal') return;
+    const peer = await createPeer(event.username, false);
+    if (!peer) return;
+    const { description, candidate } = event.data || {};
+    if (description) {
+      await peer.pc.setRemoteDescription(description);
+      await addCandidates(peer);
+      if (description.type === 'offer') {
+        await peer.pc.setLocalDescription(await peer.pc.createAnswer());
+        peer.outbox = peer.outbox.then(() => signal(event.username, { description: peer.pc.localDescription }))
+          .catch((error) => helpers.toast(error.message));
+      }
+    } else if (candidate) {
+      if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(candidate).catch(() => {});
+      else peer.candidates.push(candidate);
+    }
+  }
+
+  return {
+    init(options) { helpers = options; },
+    join,
+    leave,
+    active() { return Boolean(room); },
+    onEvent(event) {
+      queue = queue.then(() => handle(event)).catch((error) => {
+        console.error(error);
+        helpers.toast('The group voice chat ran into a problem.');
       });
     },
   };

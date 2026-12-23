@@ -85,6 +85,7 @@ async function exerciseApp(appRoot, t) {
   };
   const alice = await register('alice');
   const bob = await register('bob');
+  const charlie = await register('charlie');
   const initialProfile = await api(port, '/api/state', { cookie: alice });
   assert.equal(initialProfile.data.me.email, 'alice@example.test');
   const duplicateUsername = await api(port, '/api/register', {
@@ -119,10 +120,121 @@ async function exerciseApp(appRoot, t) {
   await request(alice, '/api/friends/bob', { action: 'request' });
   await request(bob, '/api/friends/alice', { action: 'accept' });
 
+  const liveLink = await request(alice, '/api/live-media/link', {
+    title: 'Amoura site', url: 'https://example.test/resources',
+  });
+  assert.equal(liveLink.item.title, 'Amoura site');
+  const invalidLiveLink = await api(port, '/api/live-media/link', {
+    cookie: alice, method: 'POST', body: { url: 'javascript:alert(1)' },
+  });
+  assert.equal(invalidLiveLink.response.status, 400);
+  const liveFileResponse = await fetch(`http://127.0.0.1:${port}/api/upload?${new URLSearchParams({
+    purpose: 'live-media', name: 'guide.txt',
+  })}`, {
+    method: 'POST',
+    headers: { Cookie: alice, 'X-Amoura': '1', 'Content-Type': 'text/plain' },
+    body: 'A saved profile document',
+  });
+  assert.equal(liveFileResponse.status, 200);
+  const aliceProfile = await api(port, '/api/users/alice', { cookie: bob });
+  assert.equal(aliceProfile.data.liveMedia.length, 2);
+  const aliceStateWithMedia = await api(port, '/api/state', { cookie: alice });
+  assert.equal(aliceStateWithMedia.data.me.liveMedia.length, 2);
+  const document = aliceProfile.data.liveMedia.find((item) => item.kind === 'file');
+  assert.equal(document.title, 'guide.txt');
+  const downloaded = await fetch(`http://127.0.0.1:${port}${document.url}`, { headers: { Cookie: bob } });
+  assert.equal(downloaded.status, 200);
+  assert.match(downloaded.headers.get('content-disposition'), /attachment/);
+  assert.equal(await downloaded.text(), 'A saved profile document');
+  const hiddenProfile = await api(port, '/api/users/alice', { cookie: charlie });
+  assert.deepEqual(hiddenProfile.data.liveMedia, []);
+  const deniedDownload = await fetch(`http://127.0.0.1:${port}${document.url}`, { headers: { Cookie: charlie } });
+  assert.equal(deniedDownload.status, 404);
+
+  const groupResult = await request(alice, '/api/groups', { name: 'Friends', kind: 'group', members: ['bob'] });
+  const groupId = groupResult.group.id;
+  await request(alice, '/api/chat-settings/direct/bob', { action: 'archive', value: true });
+  await request(alice, '/api/chat-settings/direct/bob', { action: 'mute', value: true });
+  await request(alice, '/api/chat-settings/direct/bob', { action: 'rename', value: 'Night shift' });
+  const privateSettings = await api(port, '/api/state', { cookie: alice });
+  const bobSettings = privateSettings.data.friends.find((friend) => friend.username === 'bob').chat;
+  assert.equal(bobSettings.archived, true);
+  assert.equal(bobSettings.muted, true);
+  assert.equal(bobSettings.title, 'Night shift');
+  const groupSettings = await request(alice, `/api/chat-settings/group/${groupId}`, { action: 'rename', value: 'The Circle' });
+  assert.equal(groupSettings.settings.title, 'The Circle');
+  const invalidSchedule = await api(port, '/api/messages/bob/schedule', {
+    cookie: alice, method: 'POST', body: { text: 'too late', scheduledAt: new Date(Date.now() - 1000).toISOString() },
+  });
+  assert.equal(invalidSchedule.response.status, 400);
+  await request(alice, '/api/messages/bob/schedule', {
+    text: 'scheduled message', scheduledAt: new Date(Date.now() + 4 * 60 * 1000).toISOString(),
+  });
+  await request(alice, `/api/groups/${groupId}/schedule`, {
+    text: 'scheduled group message', scheduledAt: new Date(Date.now() + 4 * 60 * 1000).toISOString(),
+  });
+
+  const aliceClient = 'alice-group-call-test';
+  const bobClient = 'bob-group-call-test';
+  const aliceEvents = await fetch(`http://127.0.0.1:${port}/api/events?client=${aliceClient}`, {
+    headers: { Cookie: alice },
+  });
+  const bobEvents = await fetch(`http://127.0.0.1:${port}/api/events?client=${bobClient}`, {
+    headers: { Cookie: bob },
+  });
+  assert.equal(aliceEvents.status, 200);
+  assert.equal(bobEvents.status, 200);
+  const aliceJoined = await request(alice, '/api/group-call', { action: 'join', groupId, client: aliceClient });
+  assert.deepEqual(aliceJoined.participants, []);
+  const bobJoined = await request(bob, '/api/group-call', { action: 'join', groupId, client: bobClient });
+  assert.deepEqual(bobJoined.participants, ['alice']);
+  await request(bob, '/api/group-call', {
+    action: 'signal', groupId, client: bobClient, to: 'alice', data: { candidate: { candidate: 'test' } },
+  });
+  await request(alice, '/api/group-call', { action: 'leave', groupId, client: aliceClient });
+  await request(bob, '/api/group-call', { action: 'leave', groupId, client: bobClient });
+  await aliceEvents.body.cancel();
+  await bobEvents.body.cancel();
+
+  const momentImage = Buffer.from([0, 0x50, 0x4e, 0x47, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const uploadMoment = async (color) => {
+    const params = new URLSearchParams({ purpose: 'story', ...(color ? { color } : {}) });
+    return fetch(`http://127.0.0.1:${port}/api/upload?${params}`, {
+      method: 'POST',
+      headers: { Cookie: alice, 'X-Amoura': '1', 'Content-Type': 'image/png' },
+      body: momentImage,
+    });
+  };
+  const coloredMoment = await uploadMoment('#512e4a');
+  assert.equal(coloredMoment.status, 200);
+  const defaultMoment = await uploadMoment();
+  assert.equal(defaultMoment.status, 200);
+  const invalidMoment = await uploadMoment('#ffffff');
+  assert.equal(invalidMoment.status, 400);
+  const bobMoments = await api(port, '/api/state', { cookie: bob });
+  assert.deepEqual(
+    bobMoments.data.moments.filter((moment) => moment.user.username === 'alice').map((moment) => moment.color),
+    ['#512e4a', '#203c62'],
+  );
+
   const expires = await request(alice, '/api/messages/bob', { text: 'expires' });
   assert.ok(expires.expiresAt >= Date.now() + 23 * 60 * 60 * 1000);
   const kept = await request(alice, '/api/messages/bob', { text: 'keep this', disappearAfter: false });
   assert.equal(kept.expiresAt, null);
+  const edited = await api(port, `/api/message/${kept.id}`, {
+    cookie: alice, method: 'PUT', body: { text: 'updated and saved' },
+  });
+  assert.equal(edited.response.status, 200, JSON.stringify(edited.data));
+  assert.equal(edited.data.message.text, 'updated and saved');
+  const receivedEdit = await api(port, '/api/messages/alice', { cookie: bob });
+  assert.equal(receivedEdit.data.messages.find((message) => message.id === kept.id).text, 'updated and saved');
+  const pinned = await request(alice, '/api/chat-settings/direct/bob', { action: 'pin', messageId: kept.id });
+  assert.equal(pinned.pinnedMessageId, kept.id);
+  const pinnedHistory = await api(port, '/api/messages/bob', { cookie: alice });
+  assert.equal(pinnedHistory.data.settings.pinnedMessageId, kept.id);
+  const groupMessage = await request(alice, `/api/groups/${groupId}/messages`, { text: 'group note' });
+  const groupPin = await request(alice, `/api/chat-settings/group/${groupId}`, { action: 'pin', messageId: groupMessage.id });
+  assert.equal(groupPin.pinnedMessageId, groupMessage.id);
 
   const suggestion = await request(alice, '/api/chat-background/bob', {
     action: 'request', color: '#203c62',
@@ -154,20 +266,32 @@ async function exerciseApp(appRoot, t) {
   const db = JSON.parse(await fs.readFile(dbFile, 'utf8'));
   const expiring = db.messages.find((message) => message.text === 'expires');
   expiring.expiresAt = 1;
+  db.scheduledMessages.forEach((message) => { message.at = Date.now() - 1000; });
   db.stories.push({ id: 'expired-story', owner: 'alice', file: null, at: 1 });
   await fs.writeFile(dbFile, JSON.stringify(db));
 
   server = startServer(port, dataDir, appRoot);
   await waitForServer(port, server);
-  await new Promise((resolve) => setTimeout(resolve, 250));
+  await new Promise((resolve) => setTimeout(resolve, 5500));
   const savedHistory = await api(port, '/api/messages/bob', { cookie: alice });
-  assert.deepEqual(savedHistory.data.messages.map((message) => message.text), ['keep this']);
+  assert.deepEqual(savedHistory.data.messages.map((message) => message.text), ['updated and saved', 'scheduled message']);
+  const savedGroupHistory = await api(port, `/api/groups/${groupId}/messages`, { cookie: alice });
+  assert.deepEqual(savedGroupHistory.data.messages.map((message) => message.text), ['group note', 'scheduled group message']);
   const state = await api(port, '/api/state', { cookie: bob });
   assert.equal(state.response.status, 200);
   assert.equal(state.data.me.username, 'bob');
   const persisted = JSON.parse(await fs.readFile(dbFile, 'utf8'));
-  assert.deepEqual(Object.keys(persisted.users).sort(), ['alice', 'bob']);
+  assert.deepEqual(Object.keys(persisted.users).sort(), ['alice', 'bob', 'charlie']);
   assert.equal(persisted.users.alice.email, 'alice-recovery@example.test');
+  assert.equal(persisted.users.alice.liveMedia.length, 2);
+  assert.equal(persisted.chatSettings.alice['direct:alice:bob'].muted, true);
+  assert.equal(persisted.chatPins[`group:${groupId}`], groupMessage.id);
+
+  await request(alice, '/api/chat-settings/direct/bob', { action: 'clear' });
+  const clearedAliceHistory = await api(port, '/api/messages/bob', { cookie: alice });
+  assert.deepEqual(clearedAliceHistory.data.messages, []);
+  const unchangedBobHistory = await api(port, '/api/messages/alice', { cookie: bob });
+  assert.deepEqual(unchangedBobHistory.data.messages.map((message) => message.text), ['updated and saved', 'scheduled message']);
   assert.equal(persisted.stories.some((story) => story.id === 'expired-story'), false);
 }
 
