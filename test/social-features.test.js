@@ -85,6 +85,13 @@ async function exerciseApp(appRoot, t) {
   };
   const alice = await register('alice');
   const bob = await register('bob');
+  const initialProfile = await api(port, '/api/state', { cookie: alice });
+  assert.equal(initialProfile.data.me.email, 'alice@example.test');
+  const duplicateUsername = await api(port, '/api/register', {
+    method: 'POST',
+    body: { username: 'ALICE', name: 'Duplicate', email: 'duplicate@example.test', password: 'password123', adult: true },
+  });
+  assert.equal(duplicateUsername.response.status, 409);
   const missingEmail = await api(port, '/api/register', {
     method: 'POST',
     body: { username: 'noemail', name: 'noemail', email: '', password: 'password123', adult: true },
@@ -92,7 +99,7 @@ async function exerciseApp(appRoot, t) {
   assert.equal(missingEmail.response.status, 400);
   const duplicateEmail = await api(port, '/api/register', {
     method: 'POST',
-    body: { username: 'duplicate', name: 'duplicate', email: 'alice@example.test', password: 'password123', adult: true },
+    body: { username: 'duplicate', name: 'duplicate', email: 'ALICE@EXAMPLE.TEST', password: 'password123', adult: true },
   });
   assert.equal(duplicateEmail.response.status, 409);
   const request = async (cookie, endpoint, body) => {

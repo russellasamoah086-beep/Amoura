@@ -36,11 +36,43 @@ function h(tag, props = {}, ...children) {
     else node.setAttribute(key, value);
   }
 
-  function vibrationEnabled() {
-    try { return localStorage.getItem('amoura-vibrate') !== 'off'; } catch { return true; }
-  }
   node.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
   return node;
+}
+
+function vibrationEnabled() {
+  try { return localStorage.getItem('amoura-vibrate') !== 'off'; } catch { return true; }
+}
+
+async function requestMediaPermission(kind) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Camera and microphone access need HTTPS and a supported browser.');
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: kind === 'microphone',
+      video: kind === 'camera',
+    });
+    toast(`${kind === 'camera' ? 'Camera' : 'Microphone'} allowed. Change saved access in your browser or device settings.`);
+  } catch (error) {
+    if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
+      throw new Error(`Allow ${kind} access in your browser or device settings to use it in Amoura.`);
+    }
+    throw error;
+  } finally {
+    stream?.getTracks().forEach((track) => track.stop());
+  }
+}
+
+function deviceAccessBox() {
+  return h('div', { class: 'box' },
+    h('h3', {}, 'Camera, microphone and photos'),
+    h('p', { class: 'muted' }, 'Amoura asks for camera or microphone access only when you choose a call, camera or voice feature. Your browser or device may offer one-time or remembered access; change it later in its site permissions.'),
+    h('div', { class: 'row' },
+      btn('Check camera access', () => requestMediaPermission('camera')),
+      btn('Check microphone access', () => requestMediaPermission('microphone'))),
+    h('p', { class: 'muted' }, 'Photos and videos open in your device’s file/gallery picker when you tap an upload button. Browsers do not let websites keep permanent access to your entire gallery; choose files each time.'));
 }
 
 function passwordField(props = {}) {
@@ -48,11 +80,14 @@ function passwordField(props = {}) {
   const toggle = h('button', {
     type: 'button', class: 'password-toggle',
     'aria-label': 'Show password', title: 'Show password',
-  }, 'Show');
+  },
+    h('span', { class: 'glasses-icon', 'aria-hidden': 'true' },
+      h('span', { class: 'glasses-lens' }),
+      h('span', { class: 'glasses-lens' })));
   toggle.addEventListener('click', () => {
     const showing = input.type === 'text';
     input.type = showing ? 'password' : 'text';
-    toggle.textContent = showing ? 'Show' : 'Hide';
+    toggle.classList.toggle('password-visible', !showing);
     toggle.setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
     toggle.title = showing ? 'Show password' : 'Hide password';
   });
@@ -224,7 +259,7 @@ async function restorePushSubscription() {
   if (subscription) {
     await post('/api/push-subscription', { action: 'subscribe', subscription: subscription.toJSON() });
   }
-  if (view === 'me') render();
+  if (view === 'settings') render();
 }
 
 async function removePushSubscription() {
@@ -275,7 +310,9 @@ function renderWelcome(mode = 'signin') {
   },
     h('label', {}, joining ? 'Pick a username (others search for this)' : 'Username', username),
     joining && h('label', {}, 'Display name', name),
-    joining && h('label', {}, 'Recovery email (required; used only for password resets)', email),
+    joining
+      ? h('label', {}, 'Recovery email (saved to this username for password resets)', email)
+      : h('label', {}, 'Recovery email (optional; saved if this account has none)', email),
     h('label', {}, 'Password', password),
     joining && h('label', { class: 'check' }, adult, 'I am 18 or older'),
     h('button', { type: 'submit', class: 'primary' }, joining ? 'Create account' : 'Sign in'));
@@ -303,7 +340,7 @@ function renderForgot() {
     h('button', { type: 'submit', class: 'primary' }, 'Email me a reset code'));
   showCard(
     h('h1', {}, 'Reset password'),
-    h('p', { class: 'muted' }, 'We will send a six-digit code to the recovery email saved on your profile.'),
+    h('p', { class: 'muted' }, 'We will send a six-digit code to the recovery email saved on your profile. If you created your account before recovery email was required, sign in with your email address to save it first.'),
     form,
     btn('Back to sign in', () => renderWelcome(), 'quiet'));
 }
@@ -398,11 +435,12 @@ function render() {
       tab('nearby', 'Nearby'),
       tab('moments', 'Moments'),
       tab('me', 'My profile'),
+      tab('settings', 'Settings'),
       state.me.admin ? tab('admin', 'Admin', state.openReports) : null),
     main));
 
   chatParts = null;
-  const views = { chats: renderChats, groups: renderGroups, friends: renderFriends, nearby: renderNearby, moments: renderMoments, me: renderMe, profile: renderProfile, admin: renderAdmin };
+  const views = { chats: renderChats, groups: renderGroups, friends: renderFriends, nearby: renderNearby, moments: renderMoments, me: renderMe, settings: renderSettings, profile: renderProfile, admin: renderAdmin };
   attempt(views[view])(main);
 }
 
@@ -980,7 +1018,18 @@ async function renderMe(main) {
       h('p', {}),
       h('p', {}, btn('Add picture or video', () => pickFile('image/*,video/*', () => ({ purpose: 'gallery', caption: caption.value })))),
       galleryGrid(mine, true)),
-    emailBox(), installBox(), notificationBox(), deviceAccessBox(), deleteBox());
+    emailBox(), installBox(), deleteBox());
+}
+
+function renderSettings(main) {
+  const page = h('div', { class: 'page' });
+  main.append(page);
+  page.append(
+    h('div', { class: 'box' },
+      h('h2', {}, 'Settings'),
+      h('p', { class: 'muted' }, 'Manage message alerts, vibration, and device access.')),
+    notificationBox(),
+    deviceAccessBox());
 }
 
 function emailBox() {
@@ -1111,7 +1160,7 @@ function maybePromptForNotifications() {
   }
   openModal(
     h('h2', {}, 'Enable notifications?'),
-    h('p', { class: 'muted' }, 'Get message alerts. If your browser and device support it, background push can show notifications while Amoura is closed.'),
+    h('p', { class: 'muted' }, 'Get message alerts. If your browser and device support it, background push can show notifications while Amoura is closed. You can change this later in Settings.'),
     btn('Enable notifications', async () => { closeModal(); await enableNotifications(); }, 'primary'),
     btn('Not now', closeModal, 'quiet'));
 }
@@ -1147,36 +1196,6 @@ function notifyMessage(message, groupTitle = null, target = {}) {
     notification.onclick = () => { window.focus(); openChat(sender); notification.close(); };
   }
 
-  async function requestMediaPermission(kind) {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error('Camera and microphone access need HTTPS and a supported browser.');
-    }
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: kind === 'microphone',
-        video: kind === 'camera',
-      });
-      toast(`${kind === 'camera' ? 'Camera' : 'Microphone'} allowed. Change saved access in your browser or device settings.`);
-    } catch (error) {
-      if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
-        throw new Error(`Allow ${kind} access in your browser or device settings to use it in Amoura.`);
-      }
-      throw error;
-    } finally {
-      stream?.getTracks().forEach((track) => track.stop());
-    }
-  }
-
-  function deviceAccessBox() {
-    return h('div', { class: 'box' },
-      h('h3', {}, 'Camera, microphone and photos'),
-      h('p', { class: 'muted' }, 'Amoura asks for camera or microphone access only when you choose a call, camera or voice feature. Your browser or device may offer one-time or remembered access; change it later in its site permissions.'),
-      h('div', { class: 'row' },
-        btn('Check camera access', () => requestMediaPermission('camera')),
-        btn('Check microphone access', () => requestMediaPermission('microphone'))),
-      h('p', { class: 'muted' }, 'Photos and videos open in your device’s file/gallery picker when you tap an upload button. Browsers do not let websites keep permanent access to your entire gallery; choose files each time.'));
-  }
 }
 
 function deleteBox() {

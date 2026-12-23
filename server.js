@@ -65,6 +65,11 @@ const fail = (status, message) => { throw new HttpError(status, message); };
 
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const findUser = (name) => (typeof name === 'string' && has(db.users, name) ? db.users[name] : null);
+const usernameInUse = (username) => Object.entries(db.users).some(([key, user]) =>
+  [key, user.username].some((value) => typeof value === 'string' && value.toLowerCase() === username));
+const emailInUse = (email, exceptUsername = '') => Object.entries(db.users).some(([key, user]) =>
+  key !== exceptUsername && user.username !== exceptUsername
+    && String(user.email || '').trim().toLowerCase() === email);
 const cleanText = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
 const remove = (list, item) => {
   const at = list.indexOf(item);
@@ -946,12 +951,12 @@ async function handleApi(req, res, url) {
     if (RESERVED_NAMES.includes(username)) fail(409, 'That username is taken.');
     const email = cleanEmail(body.email);
     if (!email) fail(400, 'Email is required.');
-    if (Object.values(db.users).some((u) => (u.email || '').toLowerCase() === email)) fail(409, 'That email is already in use.');
+    if (emailInUse(email)) fail(409, 'That email is already in use.');
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = await scrypt(password, salt);
     // Checked after the await so two people can't grab the same name at once.
-    if (username in db.users) fail(409, 'That username is taken.');
-    if (Object.values(db.users).some((u) => (u.email || '').toLowerCase() === email)) fail(409, 'That email is already in use.');
+    if (usernameInUse(username)) fail(409, 'That username is taken.');
+    if (emailInUse(email)) fail(409, 'That email is already in use.');
     db.users[username] = {
       username, name, salt, hash, email, bio: '', avatar: null, gallery: [], createdAt: Date.now(),
       friends: [], incoming: [], blocked: [], importantFriends: [],
@@ -972,6 +977,13 @@ async function handleApi(req, res, url) {
       fail(401, 'Wrong username or password.');
     }
     if (user.suspended) fail(403, 'This account has been suspended.');
+    if (!user.email && body.email) {
+      const email = cleanEmail(body.email);
+      if (!email) fail(400, 'Enter a valid recovery email or leave it blank to sign in.');
+      if (emailInUse(email, username)) fail(409, 'That email is already in use. Sign in without it, then add your own recovery email in My profile.');
+      user.email = email;
+      save();
+    }
     startSession(req, res, username);
     return sendJson(res, 200, {});
   }
@@ -1248,7 +1260,7 @@ async function handleApi(req, res, url) {
     if (!(await passwordMatches(me, body.password))) fail(403, 'That password is not right.');
     const email = cleanEmail(body.email);
     if (!email) fail(400, 'Email is required.');
-    if (Object.values(db.users).some((u) => u.username !== me.username && (u.email || '').toLowerCase() === email)) fail(409, 'That email is already in use.');
+    if (emailInUse(email, me.username)) fail(409, 'That email is already in use.');
     me.email = email;
     save();
     return sendJson(res, 200, {});
