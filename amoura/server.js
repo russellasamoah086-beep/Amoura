@@ -17,7 +17,7 @@ const { db, save, saveNow, newId, filePath, storeFile, deleteFile } = require('.
 const mail = require('./mail');
 
 const PORT = Number(process.env.PORT) || 3000;
-const PUBLIC_DIR = __dirname;
+const PUBLIC_DIR = path.join(__dirname, '..');
 const SESSION_DAYS = 30;
 const DAY = 24 * 60 * 60 * 1000;
 const LOCATION_LIFETIME = 60 * 60 * 1000; // a shared location fades after 1 hour
