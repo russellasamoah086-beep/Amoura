@@ -218,6 +218,7 @@ function pickFile(accept, getParams) {
     if (!file) return;
     const params = getParams(file);
     if (!params) return;
+    params.name = params.name || file.name;
     toast('Uploading…');
     await api(`/api/upload?${new URLSearchParams(params)}`, { method: 'POST', file });
     toast('Uploaded');
@@ -426,7 +427,7 @@ function render() {
   stopRecording(false); // leaving a screen cancels a recording, so nothing is sent by surprise
   const unread = state.friends.reduce((sum, f) => sum + f.unread, 0);
   const tab = (id, label, count) => h('button', {
-    class: view === id ? 'active' : '',
+    class: `nav-tab${view === id ? ' active' : ''}`,
     onclick: () => { view = id; chatWith = null; render(); },
   }, label, count ? h('span', { class: 'badge' }, String(count)) : null);
 
@@ -736,13 +737,6 @@ async function renderChats(main) {
         sendText();
       }
     },
-  });
-
-  on('message-expired', ({ id }) => {
-    if (!messages.some((message) => message.id === id)) return;
-    messages = messages.filter((message) => message.id !== id);
-    if (chatParts) drawMessages();
-    refresh().catch(() => {});
   });
 
   const sendText = attempt(async () => {
@@ -1190,6 +1184,18 @@ function galleryGrid(person, own) {
 
 function liveMediaGrid(person, own) {
   const items = person.liveMedia || [];
+  let selectedItem = null;
+  let selectedButton = null;
+  const specify = btn('Specify selected', () => {
+    if (!selectedItem) return;
+    const sender = selectedItem.sender;
+    openModal(
+      h('h2', {}, 'Media details'),
+      h('p', {}, selectedItem.title),
+      h('p', { class: 'muted' }, sender ? `Sent by ${sender.name} (@${sender.username})` : 'Added directly to Live Media'),
+      selectedItem.at && h('p', { class: 'muted' }, new Date(selectedItem.at).toLocaleString()));
+  }, 'quiet');
+  specify.disabled = true;
   const categories = [
     ['Images', (item) => item.kind === 'image'],
     ['Videos', (item) => item.kind === 'video'],
@@ -1219,6 +1225,25 @@ function liveMediaGrid(person, own) {
           preview,
           h('div', { class: 'live-media-caption' },
             h('span', {}, item.title),
+            own && h('button', {
+              type: 'button',
+              class: 'quiet live-media-select',
+              'aria-pressed': false,
+              onclick: (event) => {
+                if (selectedButton) {
+                  selectedButton.setAttribute('aria-pressed', 'false');
+                  selectedButton.textContent = 'Select';
+                  selectedButton.closest('.live-media-item')?.classList.remove('selected');
+                }
+                selectedItem = selectedItem === item ? null : item;
+                selectedButton = selectedItem ? event.currentTarget : null;
+                const active = Boolean(selectedItem);
+                event.currentTarget.setAttribute('aria-pressed', String(active));
+                event.currentTarget.textContent = active ? 'Selected' : 'Select';
+                event.currentTarget.closest('.live-media-item')?.classList.toggle('selected', active);
+                specify.disabled = !selectedItem;
+              },
+            }, 'Select'),
             own && btn('Remove', async () => {
               await api(`/api/live-media/${item.id}`, { method: 'DELETE' });
               await refresh();
@@ -1231,6 +1256,7 @@ function liveMediaGrid(person, own) {
       ? 'Keep your videos, links, documents and files together on your profile.'
       : `Videos, links, documents and files shared on ${person.name}'s profile.`),
     own && h('div', { class: 'row' },
+      specify,
       btn('＋ Add files', () => pickFile('*/*', (file) => ({ purpose: 'live-media', name: file.name })), 'primary'),
       btn('＋ Add link', () => addLiveMediaLink())),
     ...content.filter(Boolean));
@@ -1316,8 +1342,24 @@ function renderSettings(main) {
     h('div', { class: 'box' },
       h('h2', {}, 'Settings'),
       h('p', { class: 'muted' }, 'Manage message alerts, vibration, and device access.')),
+    keptMediaBox(),
     notificationBox(),
     deviceAccessBox());
+}
+
+function keptMediaBox() {
+  const enabled = h('input', {
+    type: 'checkbox',
+    checked: Boolean(state.me.saveKeptMedia),
+    onchange: async () => {
+      await post('/api/live-media-settings', { enabled: enabled.checked });
+      await refresh();
+    },
+  });
+  return h('div', { class: 'box' },
+    h('h3', {}, 'Live Media'),
+    h('p', { class: 'muted' }, 'Automatically save pictures, videos, files, and links from chats when you choose to keep them (turn off 24h disappearing).'),
+    h('label', { class: 'check' }, enabled, 'Save kept chat media to Live Media'));
 }
 
 function emailBox() {
@@ -1700,6 +1742,13 @@ function connect() {
 
   on('message-update', (m) => {
     if (messages.some((x) => x.id === m.id)) upsertMessage(m);
+    refresh().catch(() => {});
+  });
+
+  on('message-expired', ({ id }) => {
+    if (!messages.some((message) => message.id === id)) return;
+    messages = messages.filter((message) => message.id !== id);
+    if (chatParts) drawMessages();
     refresh().catch(() => {});
   });
 
