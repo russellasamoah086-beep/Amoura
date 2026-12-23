@@ -20,6 +20,10 @@ let shownOnce = null;  // temporary URL of a view-once picture
 let drafts = {};       // unsaved edits on "My profile", kept across redraws
 let installPrompt = null; // the browser's "install this app" offer, when it makes one
 let pushReady = false;
+const SITE_ZOOM_KEY = 'amoura-site-zoom';
+const SITE_ZOOM_MIN = 0.7;
+const SITE_ZOOM_MAX = 1.3;
+let siteZoom = readSiteZoom();
 const CHAT_BACKGROUNDS = [
   ['Forest', '#173a2f'], ['Ocean', '#203c62'], ['Plum', '#512e4a'],
   ['Amber', '#51402a'], ['Slate', '#37424b'],
@@ -45,6 +49,26 @@ function h(tag, props = {}, ...children) {
 function vibrationEnabled() {
   try { return localStorage.getItem('amoura-vibrate') !== 'off'; } catch { return true; }
 }
+
+function readSiteZoom() {
+  try {
+    const saved = localStorage.getItem(SITE_ZOOM_KEY);
+    if (saved === null) return 1;
+    const value = Number(saved);
+    return Number.isFinite(value) ? Math.min(SITE_ZOOM_MAX, Math.max(SITE_ZOOM_MIN, value)) : 1;
+  } catch { return 1; }
+}
+
+function setSiteZoom(value) {
+  siteZoom = Math.min(SITE_ZOOM_MAX, Math.max(SITE_ZOOM_MIN, Math.round(value * 10) / 10));
+  document.documentElement.style.zoom = String(siteZoom);
+  try { localStorage.setItem(SITE_ZOOM_KEY, String(siteZoom)); } catch (error) {
+    console.warn('Could not save site zoom preference:', error.name);
+  }
+  return siteZoom;
+}
+
+setSiteZoom(siteZoom);
 
 async function requestMediaPermission(kind) {
   if (!navigator.mediaDevices?.getUserMedia) {
@@ -1346,9 +1370,30 @@ function renderSettings(main) {
     h('div', { class: 'box' },
       h('h2', {}, 'Settings'),
       h('p', { class: 'muted' }, 'Manage message alerts, vibration, and device access.')),
+    siteZoomBox(),
     keptMediaBox(),
     notificationBox(),
     deviceAccessBox());
+}
+
+function siteZoomBox() {
+  const level = h('output', { class: 'site-zoom-level', 'aria-live': 'polite' });
+  const zoomOut = btn('−', () => updateZoom(siteZoom - 0.1), 'quiet', 'Zoom out on the whole site');
+  const zoomIn = btn('+', () => updateZoom(siteZoom + 0.1), 'quiet', 'Zoom in on the whole site');
+  const reset = btn('Reset', () => updateZoom(1), 'quiet', 'Reset site zoom');
+  function updateZoom(value) {
+    setSiteZoom(value);
+    level.value = `${Math.round(siteZoom * 100)}%`;
+    level.textContent = level.value;
+    zoomOut.disabled = siteZoom <= SITE_ZOOM_MIN;
+    zoomIn.disabled = siteZoom >= SITE_ZOOM_MAX;
+  }
+  updateZoom(siteZoom);
+  return h('div', { class: 'box site-zoom' },
+    h('h3', {}, 'Site display size'),
+    h('p', { class: 'muted' }, 'Zoom the whole site to fit your phone. Browser pinch-to-zoom is also enabled.'),
+    h('div', { class: 'row site-zoom-controls', role: 'group', 'aria-label': 'Site zoom controls' },
+      zoomOut, level, zoomIn, reset));
 }
 
 function keptMediaBox() {

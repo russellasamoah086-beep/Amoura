@@ -11,7 +11,7 @@
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  touch-action: pan-x pan-y;
+  touch-action: pan-x pan-y pinch-zoom;
   overflow-x: hidden;
 }
 
@@ -350,6 +350,9 @@ nav button.active::before{content:"";display:inline-block;width:5px;height:18px;
   .live-media-caption button { min-height: 2.4rem; }
   .group-chat { width: 100%; height: calc(var(--app-height) - 190px); min-height: 280px; max-height: none; margin: .4rem auto; border-radius: 14px; }
 }
+.site-zoom-controls { align-items: center; }
+.site-zoom-controls button { min-width: 3rem; min-height: 2.8rem; font-size: 1.2rem; }
+.site-zoom-level { min-width: 3.5rem; text-align: center; font-weight: 700; }
 
 
 /* Amoura signature chat studio: stickers, share sheet, circles and communities */

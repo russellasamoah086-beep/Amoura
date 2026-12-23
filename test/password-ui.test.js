@@ -44,9 +44,9 @@ for (const htmlFile of [
   path.join(root, 'index.html'),
   path.join(root, 'amoura', 'public', 'index.html'),
 ]) {
-  test(`mobile viewport is fixed in ${path.relative(root, htmlFile)}`, () => {
+  test(`mobile viewport permits zoom in ${path.relative(root, htmlFile)}`, () => {
     const html = fs.readFileSync(htmlFile, 'utf8');
-    assert.match(html, /maximum-scale=1/);
-    assert.match(html, /user-scalable=no/);
+    assert.match(html, /name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/);
+    assert.doesNotMatch(html, /maximum-scale=|user-scalable=no/);
   });
 }
