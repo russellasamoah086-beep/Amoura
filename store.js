@@ -26,6 +26,7 @@ const emptyDatabase = () => ({
   groups: {},   // group chats and communities
   stories: [],  // 24-hour "moments"
   files: {},    // fileId -> { owner, type, purpose }
+  streaks: {},  // conversation -> glow streak counter
   resets: {},   // hashed password-reset token -> { username, expires }
   pushSubscriptions: {}, // username -> browser push subscriptions
   reports: [],  // reports sent in by users, for the admin page

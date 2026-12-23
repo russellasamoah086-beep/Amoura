@@ -30,17 +30,23 @@ Set these as environment variables in your Render service's Environment settings
 Names like "admin" and "support" cannot be registered.
 
 ### Password reset with Gmail
+**On Render's free plan, use the relay.** Free services cannot reach Gmail's mail ports
+(25, 465, 587), so `EMAIL_USER` and `EMAIL_PASS` alone never deliver there. Follow the steps
+at the top of `gmail-relay.gs`, then set `MAIL_WEBHOOK_URL` and `MAIL_WEBHOOK_SECRET`.
+Admins can check it with **Send me a test email** on the Admin page.
+
+On a paid plan or another host, the App Password way works:
 1. Use a Gmail account for Amoura (a separate one is best).
 2. Turn on 2-Step Verification: myaccount.google.com, Security.
 3. In the same Security area, search for "App passwords" and create one called Amoura.
    Google shows 16 letters. Spaces do not matter.
 4. Set `EMAIL_USER` (the Gmail address), `EMAIL_PASS` (the 16-character Google App Password without spaces), and `APP_URL` (your deployed site URL). Amoura sends through `smtp.gmail.com` on port 587.
-5. New accounts save their unique recovery email at signup. Existing accounts without one can enter it at sign-in; it is saved after the password is verified and only when the email is not already tied to another account. Users can update it under My profile. On password reset, enter both the username and its saved email; codes are only sent when the two match, and the reset page confirms the address entered.
+5. New accounts save their unique recovery email at signup. Existing accounts without one can enter it at sign-in; it is saved after the password is verified and only when the email is not already tied to another account. Users can update it under You, then Settings. On password reset, enter both the username and its saved email; codes are only sent when the two match, and the reset page confirms the address entered.
 Codes work once and expire after an hour. If Gmail rejects the message, the page reports a send failure instead of claiming the code was sent. Successful deliveries are recorded in Render Logs. Gmail limits sending to about 500 emails a day.
 
 ### Priority messages and device access
-1. Mark a friend important in the Friends or Chats list to pin their chat and prioritize their alerts.
-2. For notifications while the app is closed, generate a VAPID key pair with `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (for example, `mailto:you@example.com`) in Render. Enable notifications in My profile and install Amoura on supported devices.
+1. Mark a friend important in the Mutuals list to pin their chat and prioritize their alerts.
+2. For notifications while the app is closed, generate a VAPID key pair with `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (for example, `mailto:you@example.com`) in Render. Enable notifications under You, then Settings and install Amoura on supported devices.
 3. Device lock-screen visibility depends on browser and operating-system notification settings. The notification's Reply action opens that friend's chat; web browsers do not support a portable typed reply directly from the lock screen.
 4. Camera and microphone access is requested only when selected. Browser/device permission prompts control whether access is one-time or remembered; change saved access in device or browser settings. Photos and videos use the device's picker each time because websites cannot keep permanent access to a whole gallery.
 
@@ -61,16 +67,24 @@ Another relay can be used with `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL`.
 
 ## Install it as an app
 Amoura is a web app that can be installed:
-- **Android (Chrome):** menu, "Install app". Or My profile, "Install Amoura".
+- **Android (Chrome):** menu, "Install app". Or You, Settings, "Install Amoura".
 - **iPhone/iPad (Safari):** Share, "Add to Home Screen".
 - **Windows/Mac (Chrome or Edge):** the install icon in the address bar.
 It then opens full screen with its own icon. It needs the HTTPS address from your host.
-After installation, Amoura offers an optional notification-permission prompt; you can also enable it later in My profile. Message alerts work while the site or installed app is open in the background. Push delivery after the app is fully closed needs a push service and is not included.
+After installation, Amoura offers an optional notification-permission prompt; you can also enable it later under You, Settings. Message alerts work while the site or installed app is open in the background. Push delivery after the app is fully closed needs a push service and is not included.
+
+## Fun things
+- **Stickers**: tap the sticker button in any chat or group; one tap sends. Your own pictures work too: from your phone, by pasting, or (Android, with Amoura installed) by choosing Amoura in another app's Share menu.
+- **Glow streaks** (✨): counts the days in a row that two mutuals both send something.
+- **This or That**: an either-or vote, from the + menu or the arrows button in a group.
+- **Buzz**: shakes your mutual's screen. From the + menu.
+- **Double-tap** a message to heart it, and react to a moment with one tap.
 
 ## Messages and privacy
+- Reply to a specific message: swipe it to the right on a phone, or press **Reply**. Tap the quote to jump to the original.
 - Moments disappear after 24 hours. New direct and group messages (including media and stickers) also disappear after 24 hours by default; uncheck **24h** before sending to keep a message.
 - Friends can suggest one of the available chat backgrounds. The background changes for both people only after the other person accepts.
-- **People online** shows signed-in users who are not blocked; send a friend request and wait for them to accept before messaging or calling.
+- **Online now** (on the Mutuals page) shows signed-in users who are not blocked; send a friend request and wait for them to accept before messaging or calling.
 
 ## Things to know before opening it to the public
 - Data is one JSON file plus files on disk: back up `DATA_DIR`. Move to a real database as you grow.
