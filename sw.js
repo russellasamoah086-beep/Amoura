@@ -4,7 +4,8 @@
 // Only the app's own files are kept. Messages, pictures and everything else
 // private always come live from the server and are never stored here.
 
-const CACHE = 'amoura-shell-v9';
+const CACHE = 'amoura-shell-v10';
+const SHARED = 'amoura-shared'; // one picture, waiting for you to pick who gets it
 const SHELL = ['/', '/styles.css', '/app.js', '/calls.js', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
@@ -14,7 +15,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE && key !== SHARED).map((key) => caches.delete(key))))
       .then(() => self.clients.claim()),
   );
 });
@@ -22,21 +23,40 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
-  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
-  if (!SHELL.includes(url.pathname) && !url.pathname.startsWith('/icons/')) return; // api and media go straight out
+  if (url.origin !== self.location.origin) return;
 
-  // Newest copy when online, the saved copy when not.
-  event.respondWith(
-    fetch(request)
-      .then((response) => {
-        if (response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE).then((cache) => cache.put(request, copy));
-        }
-        return response;
-      })
-      .catch(() => caches.match(request, { ignoreSearch: true })),
-  );
+  // Another app shared a picture to Amoura (see share_target in the manifest).
+  if (request.method === 'POST' && url.pathname === '/share-target') {
+    event.respondWith((async () => {
+      const file = (await request.formData()).get('picture');
+      if (file && file.type.startsWith('image/')) {
+        const box = await caches.open(SHARED);
+        await box.put('/shared-picture', new Response(file, { headers: { 'Content-Type': file.type } }));
+      }
+      return Response.redirect('/?shared=1', 303);
+    })());
+    return;
+  }
+  if (request.method !== 'GET') return;
+  const appPage = request.mode === 'navigate' && ['/', '/reset-password'].includes(url.pathname);
+  if (!appPage && !SHELL.includes(url.pathname) && !url.pathname.startsWith('/icons/')) return; // api and media go straight out
+  const key = appPage ? '/' : url.pathname;
+
+  // Newest copy when the server is quick. If it is asleep, down or unreachable, open
+  // the saved copy instead, so the app shows its own waiting screen, not the host's.
+  const saved = caches.match(key);
+  const live = fetch(request).then(async (response) => {
+    if (!response.headers.get('X-Amoura-App')) throw new Error('not from Amoura');
+    if (response.ok) await (await caches.open(CACHE)).put(key, response.clone());
+    return response;
+  });
+  event.waitUntil(live.catch(() => {})); // still wakes the server and refreshes the saved copy
+
+  event.respondWith(saved.then((copy) => {
+    if (!copy) return live.catch(() => fetch(request));
+    const slow = new Promise((resolve) => setTimeout(() => resolve(copy), 2500));
+    return Promise.race([live.catch(() => copy), slow]);
+  }));
 });
 
 self.addEventListener('push', (event) => {

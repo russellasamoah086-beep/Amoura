@@ -42,7 +42,9 @@ const ADMINS = (process.env.ADMIN_USERS || '')
 const isAdmin = (user) => ADMINS.includes(user.username);
 
 // The address of the site, used for the link inside reset emails.
-const APP_URL = (process.env.APP_URL || '').replace(/\/+$/, '');
+// Render fills in RENDER_EXTERNAL_URL by itself, so reset links work even if APP_URL is left out.
+const APP_URL = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim()
+  .replace(/\/+$/, '').replace(/^(?!https?:\/\/)(?=.)/i, 'https://');
 const RESET_LIFETIME = 60 * 60 * 1000;
 const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
 const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
@@ -97,6 +99,34 @@ function requireFriend(me, name) {
 }
 
 const chatKey = (a, b) => [a, b].sort().join(':');
+
+// Glow streaks: days in a row on which both people sent something (UTC days).
+// Only the count is kept, because the messages themselves disappear.
+function feedStreak(from, to, at) {
+  const key = chatKey(from, to);
+  const today = Math.floor(at / DAY);
+  const streak = db.streaks[key] || (db.streaks[key] = { count: 0, mutualDay: 0, day: 0, senders: [] });
+  if (streak.day !== today) Object.assign(streak, { day: today, senders: [] });
+  if (!streak.senders.includes(from)) streak.senders.push(from);
+  if (streak.senders.length === 2 && streak.mutualDay !== today) {
+    streak.count = streak.mutualDay === today - 1 ? streak.count + 1 : 1;
+    streak.mutualDay = today;
+  }
+}
+
+function streakOf(a, b) {
+  const streak = db.streaks[chatKey(a, b)];
+  return streak && streak.mutualDay >= Math.floor(Date.now() / DAY) - 1 ? streak.count : 0;
+}
+
+// Turns a "This or That" or a Buzz into the fields a message stores.
+function playFields(body) {
+  if (body.buzz === true) return { buzz: true, text: '👋 Buzz!', sticker: null };
+  if (!body.poll) return null;
+  const options = [cleanText(body.poll.a, 60), cleanText(body.poll.b, 60)];
+  if (!options[0] || !options[1]) fail(400, 'Fill in both choices.');
+  return { poll: { options, votes: {} }, text: `This or That: ${options[0]} or ${options[1]}`, sticker: null };
+}
 
 // ------------------------------------------------------------ live stream ---
 
@@ -423,7 +453,34 @@ function publicMessage(m) {
     groupId: m.groupId || null,
     edited: Boolean(m.edited),
     deleted: Boolean(m.deleted),
+    reply: m.replyTo ? quoteOf(m.replyTo) : null,
+    buzz: Boolean(m.buzz) && !m.deleted,
+    poll: m.poll && !m.deleted ? m.poll : null,
   };
+}
+
+// The quoted line above a reply. It is looked up fresh every time and never copied,
+// so an unsent or expired message cannot live on inside someone's reply.
+function quoteOf(id) {
+  const original = db.messages.find((m) => m.id === id && (!m.expiresAt || m.expiresAt > Date.now()));
+  if (!original) return { id, gone: true };
+  const hidden = original.viewOnce || original.deleted;
+  return {
+    id,
+    from: original.from,
+    text: hidden ? '' : original.text.slice(0, 140),
+    deleted: Boolean(original.deleted),
+    viewOnce: Boolean(original.viewOnce),
+    sticker: !hidden && original.sticker ? original.sticker : null,
+    media: !hidden && original.file ? { type: original.type, voice: original.voice } : null,
+    card: !hidden && original.card ? { username: original.card } : null,
+  };
+}
+
+// A reply may only quote a message from the same conversation.
+function replyTarget(id, sameChat) {
+  const original = id && db.messages.find((m) => m.id === id);
+  return original && sameChat(original) ? { replyTo: original.id } : {};
 }
 
 const between = (m, a, b) => (m.from === a && m.to === b) || (m.from === b && m.to === a);
@@ -466,6 +523,7 @@ function appState(me) {
       ...card(friend), unread, last: last ? publicMessage(last) : null,
       important: Array.isArray(me.importantFriends) && me.importantFriends.includes(friend.username),
       chat,
+      streak: streakOf(me.username, friend.username),
     };
   });
 
@@ -555,6 +613,7 @@ function friendAction(me, name, action) {
 // --------------------------------------------------------------- messages ---
 
 function addMessage(from, to, extra) {
+  feedStreak(from.username, to.username, Date.now());
   const at = Date.now();
   const { disappearAfter, ...fields } = extra;
   const message = {
@@ -606,7 +665,8 @@ function myMessage(me, id) {
     expireMessages();
     fail(404, 'Message not found.');
   }
-  if (!m || (m.from !== me.username && m.to !== me.username)) fail(404, 'Message not found.');
+  const mine = m && (m.groupId ? db.groups[m.groupId]?.members.includes(me.username) : m.from === me.username || m.to === me.username);
+  if (!mine) fail(404, 'Message not found.');
   return m;
 }
 
@@ -896,10 +956,10 @@ async function handleUpload(req, me, query) {
     const file = keep();
     if (groupId) {
       const group = groupFor(me, groupId);
-      addGroupMessage(me, group, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0' });
+      addGroupMessage(me, group, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0', ...replyTarget(query.get('replyTo'), (m) => m.groupId === group.id) });
     } else {
       const friend = requireFriend(me, to);
-      addMessage(me, friend, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0' });
+      addMessage(me, friend, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0', ...replyTarget(query.get('replyTo'), (m) => !m.groupId && between(m, me.username, friend.username)) });
     }
     return {};
   } else if (purpose === 'live-media') {
@@ -935,10 +995,10 @@ async function handleUpload(req, me, query) {
     const disappearAfter = query.get('disappearAfter') !== '0';
     if (groupId) {
       const group = groupFor(me, groupId);
-      addGroupMessage(me, group, { file: keep(), type, voice: kind === 'audio', viewOnce, disappearAfter });
+      addGroupMessage(me, group, { file: keep(), type, voice: kind === 'audio', viewOnce, disappearAfter, ...replyTarget(query.get('replyTo'), (m) => m.groupId === group.id) });
     } else {
       const friend = requireFriend(me, query.get('to'));
-      addMessage(me, friend, { file: keep(), type, voice: kind === 'audio', viewOnce, disappearAfter });
+      addMessage(me, friend, { file: keep(), type, voice: kind === 'audio', viewOnce, disappearAfter, ...replyTarget(query.get('replyTo'), (m) => !m.groupId && between(m, me.username, friend.username)) });
     }
     return {};
   }
@@ -1106,6 +1166,8 @@ function eraseUser(user) {
   user.gallery.forEach((item) => deleteFile(item.id));
   for (const [id, file] of Object.entries(db.files)) if (file.owner === name) deleteFile(id);
 
+  for (const key of Object.keys(db.streaks)) if (key.split(':').includes(name)) delete db.streaks[key];
+
   for (const other of Object.values(db.users)) {
     if (other === user) continue;
     remove(other.friends, name);
@@ -1176,7 +1238,9 @@ async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').slice(2); // drop "" and "api"
   const [first, second, third] = parts;
   const method = req.method;
-  const ip = req.socket.remoteAddress;
+  // Behind Render everyone arrives from the same proxy, which would make all
+  // visitors share one sign-up and password-reset limit.
+  const ip = (process.env.RENDER && req.headers['cf-connecting-ip']) || req.socket.remoteAddress;
 
   // A custom header other websites cannot add without our permission.
   if (method !== 'GET' && req.headers['x-amoura'] !== '1') fail(403, 'Request refused.');
@@ -1554,9 +1618,12 @@ async function handleApi(req, res, url) {
     rateLimit(`message:${me.username}`, 120, 60 * 1000);
     const text = cleanText(body.text, 4000);
     const sticker = cleanText(body.sticker, 40);
-    if (!text && !sticker) fail(400, 'Write a message or choose a sticker.');
+    const play = playFields(body);
+    if (!play && !text && !sticker) fail(400, 'Write a message or choose a sticker.');
+    if (play?.buzz) rateLimit(`buzz:${me.username}`, 5, 60 * 1000);
     return sendJson(res, 200, addGroupMessage(me, group, {
-      text, sticker: sticker || null, disappearAfter: body.disappearAfter !== false,
+      text, sticker: sticker || null, ...play, disappearAfter: body.disappearAfter !== false,
+      ...replyTarget(body.replyTo, (m) => m.groupId === group.id),
     }));
   }
 
@@ -1591,7 +1658,7 @@ async function handleApi(req, res, url) {
 
   if (method === 'PUT' && first === 'message' && second) {
     const m = myMessage(me, second);
-    if (m.from !== me.username || m.deleted || m.viewOnce || m.file || m.sticker) fail(403, 'Only your own text messages can be edited.');
+    if (m.from !== me.username || m.deleted || m.viewOnce || m.file || m.sticker || m.poll || m.buzz) fail(403, 'Only your own text messages can be edited.');
     if (Date.now() - m.at > 15 * 60 * 1000) fail(409, 'Messages can only be edited for 15 minutes.');
     const text = cleanText(body.text, 4000);
     if (!text) fail(400, 'A message cannot be empty.');
@@ -1618,6 +1685,20 @@ async function handleApi(req, res, url) {
       reason: body.reason, details: cleanText(body.details, 1000), snapshot, status: 'open', note: '',
     });
     save();
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'admin' && second === 'test-email') {
+    requireAdmin(me);
+    rateLimit(`test-email:${me.username}`, 5, 10 * 60 * 1000);
+    if (!mail.enabled) fail(503, 'Email is not set up: add the MAIL_WEBHOOK or EMAIL settings.');
+    if (!me.email) fail(400, 'Save a recovery email on your own account first.');
+    try {
+      await mail.send({ to: me.email, subject: 'Amoura test email', text: 'Password reset emails are working.' });
+    } catch (error) {
+      console.error('Test email failed:', error.code || error.name);
+      fail(502, `Sending failed (${error.code || error.name}). See the README, "Password reset".`);
+    }
     return sendJson(res, 200, {});
   }
 
@@ -1764,9 +1845,12 @@ async function handleApi(req, res, url) {
       else fail(409, 'That profile cannot be shared with them.');
     }
     const sticker = cleanText(body.sticker, 40);
-    if (!text && !recommended && !sticker) fail(400, 'Write something first.');
+    const play = playFields(body);
+    if (!play && !text && !recommended && !sticker) fail(400, 'Write something first.');
+    if (play?.buzz) rateLimit(`buzz:${me.username}`, 5, 60 * 1000);
     return sendJson(res, 200, addMessage(me, friend, {
-      text, card: recommended, sticker: sticker || null, disappearAfter: body.disappearAfter !== false,
+      text, card: recommended, sticker: sticker || null, ...play, disappearAfter: body.disappearAfter !== false,
+      ...replyTarget(body.replyTo, (m) => !m.groupId && between(m, me.username, friend.username)),
     }));
   }
 
@@ -1794,12 +1878,22 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, {});
   }
 
+  if (method === 'POST' && first === 'message' && third === 'vote') {
+    const m = myMessage(me, second);
+    if (m.groupId) groupFor(me, m.groupId);
+    else requireFriend(me, m.from === me.username ? m.to : m.from);
+    if (m.deleted || !m.poll || ![0, 1].includes(body.choice)) fail(400, 'Cannot vote on that.');
+    m.poll.votes[me.username] = body.choice;
+    messageChanged(m);
+    return sendJson(res, 200, {});
+  }
+
   if (method === 'DELETE' && first === 'message' && second) {
     const m = myMessage(me, second);
     if (m.from !== me.username) fail(403, 'You can only unsend your own messages.');
     clearPinIfMessage(m.id);
     deleteFile(m.file);
-    Object.assign(m, { deleted: true, text: '', file: null, card: null, reactions: {} });
+    Object.assign(m, { deleted: true, text: '', file: null, card: null, poll: null, buzz: false, reactions: {} });
     messageChanged(m);
     return sendJson(res, 200, {});
   }
@@ -1857,6 +1951,8 @@ const STATIC_FILES = {
 };
 
 async function handleRequest(req, res) {
+  // Lets the app tell our replies apart from the host's own "waking up" page.
+  res.setHeader('X-Amoura-App', '1');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Frame-Options', 'DENY');

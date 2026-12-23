@@ -349,3 +349,76 @@ test('messages expire by default, can be kept, and shared backgrounds require ac
   await t.test('root app', { timeout: 30000 }, (nested) => exerciseApp(root, nested));
   await t.test('nested app', { timeout: 30000 }, (nested) => exerciseApp(path.join(root, 'amoura'), nested));
 });
+
+test('replies quote a message from the same chat and never keep unsent text', async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'amoura-reply-test-'));
+  const port = await freePort();
+  const server = startServer(port, dataDir, root);
+  t.after(async () => {
+    await stopServer(server);
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  await waitForServer(port, server);
+
+  const cookies = {};
+  for (const username of ['ann', 'ben', 'cat']) {
+    const { response } = await api(port, '/api/register', {
+      method: 'POST',
+      body: { username, password: 'password123', email: `${username}@example.com`, adult: true },
+    });
+    cookies[username] = response.headers.get('set-cookie').split(';')[0];
+  }
+  const post = async (who, url, body) => (await api(port, url, { cookie: cookies[who], method: 'POST', body })).data;
+  for (const other of ['ben', 'cat']) {
+    await post('ann', `/api/friends/${other}`, { action: 'request' });
+    await post(other, '/api/friends/ann', { action: 'accept' });
+  }
+
+  const first = await post('ann', '/api/messages/ben', { text: 'the secret plan' });
+  const reply = await post('ben', '/api/messages/ann', { text: 'sounds good', replyTo: first.id });
+  assert.equal(reply.reply.text, 'the secret plan');
+  assert.equal(reply.reply.from, 'ann');
+
+  const elsewhere = await post('cat', '/api/messages/ann', { text: 'hello', replyTo: first.id });
+  assert.equal(elsewhere.reply, null);
+
+  await api(port, `/api/message/${first.id}`, { cookie: cookies.ann, method: 'DELETE', body: {} });
+  const { data } = await api(port, '/api/messages/ann', { cookie: cookies.ben });
+  const quoted = data.messages.find((m) => m.id === reply.id).reply;
+  assert.equal(quoted.deleted, true);
+  assert.equal(quoted.text, '');
+});
+
+test('streaks, this-or-that votes and buzz work between friends only', async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'amoura-play-test-'));
+  const port = await freePort();
+  const server = startServer(port, dataDir, root);
+  t.after(async () => {
+    await stopServer(server);
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  await waitForServer(port, server);
+
+  const cookies = {};
+  for (const username of ['ann', 'ben', 'cat']) {
+    const { response } = await api(port, '/api/register', {
+      method: 'POST',
+      body: { username, password: 'password123', email: `${username}@example.com`, adult: true },
+    });
+    cookies[username] = response.headers.get('set-cookie').split(';')[0];
+  }
+  const post = (who, url, body) => api(port, url, { cookie: cookies[who], method: 'POST', body });
+  await post('ann', '/api/friends/ben', { action: 'request' });
+  await post('ben', '/api/friends/ann', { action: 'accept' });
+  const streak = async () => (await api(port, '/api/state', { cookie: cookies.ann })).data.friends[0].streak;
+
+  const poll = (await post('ann', '/api/messages/ben', { poll: { a: 'Tea', b: 'Coffee' } })).data;
+  assert.equal(await streak(), 0);
+  await post('ben', '/api/messages/ann', { buzz: true });
+  assert.equal(await streak(), 1);
+
+  assert.equal((await post('cat', `/api/message/${poll.id}/vote`, { choice: 0 })).response.status, 404);
+  await post('ben', `/api/message/${poll.id}/vote`, { choice: 1 });
+  const { data } = await api(port, '/api/messages/ben', { cookie: cookies.ann });
+  assert.equal(data.messages.find((m) => m.id === poll.id).poll.votes.ben, 1);
+});

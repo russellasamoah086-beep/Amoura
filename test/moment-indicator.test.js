@@ -10,7 +10,8 @@ const root = path.join(__dirname, '..');
 for (const relativePath of ['app.js', path.join('amoura', 'public', 'app.js')]) {
   test(`moments choose original glow colors and show on profiles in ${relativePath}`, () => {
     const source = fs.readFileSync(path.join(root, relativePath), 'utf8');
-    const moments = source.match(/function renderMoments\(main\) \{([\s\S]*?)\n\}/)?.[1];
+    // The main app picks the colour in its "New moment" box; the older copy has a Moments page.
+    const moments = source.match(/function (?:renderMoments\(main|addMoment\()\) \{([\s\S]*?)\n\}/)?.[1];
     const profile = source.match(/async function renderProfile\(main\) \{([\s\S]*?)\n\}/)?.[1];
 
     assert.ok(moments, 'Moments view should exist');

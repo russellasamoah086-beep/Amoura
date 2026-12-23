@@ -16,9 +16,13 @@ for (const relativePath of ['styles.css', path.join('amoura', 'public', 'styles.
     assert.match(css, /\.chat header\s*\{[^}]*flex-wrap:\s*wrap/);
     assert.match(css, /\.composer\s*\{[^}]*flex-wrap:\s*wrap/);
     assert.match(css, /touch-action:\s*pan-x pan-y pinch-zoom/);
-    assert.match(css, /\.site-zoom-controls/);
   });
 }
+
+test('the main app has no in-app zoom control', () => {
+  const source = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+  assert.doesNotMatch(source, /siteZoomBox|style\.zoom/);
+});
 
 for (const relativePath of ['app.js', path.join('amoura', 'public', 'app.js')]) {
   test(`kept chat media can be saved and attributed in ${relativePath}`, () => {
@@ -30,6 +34,9 @@ for (const relativePath of ['app.js', path.join('amoura', 'public', 'app.js')]) 
     assert.match(source, /Sent by \$\{sender\.name\}/);
   });
 
+}
+
+for (const relativePath of [path.join('amoura', 'public', 'app.js')]) {
   test(`site-wide zoom controls are available in ${relativePath}`, () => {
     const source = fs.readFileSync(path.join(root, relativePath), 'utf8');
 
