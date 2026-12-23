@@ -83,7 +83,7 @@ async function api(url, { method = 'GET', body, file, retries = 0, timeoutMs = 0
     if (retries && [502, 503, 504].includes(response.status)) {
       throw new TypeError('Amoura is taking longer than usual to respond. Please try again; you are still on this page.');
     }
-    if (response.status === 401 && state) signedOut();
+    if (response.status === 401) signedOut();
     throw new Error(data.error || 'Something went wrong.');
   }
   return data;
