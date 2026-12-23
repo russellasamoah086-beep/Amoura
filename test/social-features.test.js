@@ -120,6 +120,33 @@ async function exerciseApp(appRoot, t) {
   await request(alice, '/api/friends/bob', { action: 'request' });
   await request(bob, '/api/friends/alice', { action: 'accept' });
 
+  await request(alice, '/api/messages/bob', {
+    text: 'Not saved while the setting is off: https://ignored.example/test',
+    disappearAfter: false,
+  });
+  let bobState = await api(port, '/api/state', { cookie: bob });
+  assert.deepEqual(bobState.data.me.liveMedia, []);
+  await request(bob, '/api/live-media-settings', { enabled: true });
+  await request(alice, '/api/messages/bob', {
+    text: 'Kept link: https://saved.example/resources',
+    disappearAfter: false,
+  });
+  const sharedImage = Buffer.from([0, 0x50, 0x4e, 0x47, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const keptImageResponse = await fetch(`http://127.0.0.1:${port}/api/upload?${new URLSearchParams({
+    purpose: 'message', to: 'bob', name: 'shared-photo.png', disappearAfter: '0',
+  })}`, {
+    method: 'POST',
+    headers: { Cookie: alice, 'X-Amoura': '1', 'Content-Type': 'image/png' },
+    body: sharedImage,
+  });
+  assert.equal(keptImageResponse.status, 200);
+  bobState = await api(port, '/api/state', { cookie: bob });
+  assert.equal(bobState.data.me.saveKeptMedia, true);
+  assert.deepEqual(
+    bobState.data.me.liveMedia.map((item) => [item.kind, item.title, item.sender?.username]),
+    [['image', 'shared-photo.png', 'alice'], ['link', 'saved.example', 'alice']],
+  );
+
   const liveLink = await request(alice, '/api/live-media/link', {
     title: 'Amoura site', url: 'https://example.test/resources',
   });
@@ -153,6 +180,13 @@ async function exerciseApp(appRoot, t) {
 
   const groupResult = await request(alice, '/api/groups', { name: 'Friends', kind: 'group', members: ['bob'] });
   const groupId = groupResult.group.id;
+  await request(alice, `/api/groups/${groupId}/messages`, {
+    text: 'Group keep: https://group.example/resources',
+    disappearAfter: false,
+  });
+  bobState = await api(port, '/api/state', { cookie: bob });
+  assert.ok(bobState.data.me.liveMedia.some((item) =>
+    item.kind === 'link' && item.title === 'group.example' && item.sender?.username === 'alice'));
   await request(alice, '/api/chat-settings/direct/bob', { action: 'archive', value: true });
   await request(alice, '/api/chat-settings/direct/bob', { action: 'mute', value: true });
   await request(alice, '/api/chat-settings/direct/bob', { action: 'rename', value: 'Night shift' });
@@ -274,9 +308,19 @@ async function exerciseApp(appRoot, t) {
   await waitForServer(port, server);
   await new Promise((resolve) => setTimeout(resolve, 5500));
   const savedHistory = await api(port, '/api/messages/bob', { cookie: alice });
-  assert.deepEqual(savedHistory.data.messages.map((message) => message.text), ['updated and saved', 'scheduled message']);
+  assert.deepEqual(savedHistory.data.messages.map((message) => message.text), [
+    'Not saved while the setting is off: https://ignored.example/test',
+    'Kept link: https://saved.example/resources',
+    '',
+    'updated and saved',
+    'scheduled message',
+  ]);
   const savedGroupHistory = await api(port, `/api/groups/${groupId}/messages`, { cookie: alice });
-  assert.deepEqual(savedGroupHistory.data.messages.map((message) => message.text), ['group note', 'scheduled group message']);
+  assert.deepEqual(savedGroupHistory.data.messages.map((message) => message.text), [
+    'Group keep: https://group.example/resources',
+    'group note',
+    'scheduled group message',
+  ]);
   const state = await api(port, '/api/state', { cookie: bob });
   assert.equal(state.response.status, 200);
   assert.equal(state.data.me.username, 'bob');
@@ -291,7 +335,13 @@ async function exerciseApp(appRoot, t) {
   const clearedAliceHistory = await api(port, '/api/messages/bob', { cookie: alice });
   assert.deepEqual(clearedAliceHistory.data.messages, []);
   const unchangedBobHistory = await api(port, '/api/messages/alice', { cookie: bob });
-  assert.deepEqual(unchangedBobHistory.data.messages.map((message) => message.text), ['updated and saved', 'scheduled message']);
+  assert.deepEqual(unchangedBobHistory.data.messages.map((message) => message.text), [
+    'Not saved while the setting is off: https://ignored.example/test',
+    'Kept link: https://saved.example/resources',
+    '',
+    'updated and saved',
+    'scheduled message',
+  ]);
   assert.equal(persisted.stories.some((story) => story.id === 'expired-story'), false);
 }
 

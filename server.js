@@ -379,6 +379,10 @@ function publicLiveMedia(user) {
     at: item.at,
     url: item.kind === 'link' ? item.url : `/media/${item.id}`,
     type: item.kind === 'link' ? '' : db.files[item.id]?.type || '',
+    sender: item.sender ? {
+      username: item.sender,
+      name: findUser(item.sender)?.name || item.sender,
+    } : null,
   }));
 }
 
@@ -480,6 +484,7 @@ function appState(me) {
       ...card(me), bio: me.bio, aboutVisibility: me.aboutVisibility,
       locationSharing: me.locationSharing,
       liveMedia: publicLiveMedia(me),
+      saveKeptMedia: Boolean(me.saveKeptMedia),
       email: me.email || '', admin: isAdmin(me), canEmail: mail.enabled,
       importantFriends: Array.isArray(me.importantFriends) ? me.importantFriends : [],
       pushEnabled: PUSH_ENABLED, pushPublicKey: PUSH_ENABLED ? VAPID_PUBLIC_KEY : '',
@@ -560,6 +565,7 @@ function addMessage(from, to, extra) {
     ...fields,
   };
   db.messages.push(message);
+  if (message.expiresAt === null && !message.viewOnce) saveKeptMessageMedia(to, message, from);
   save();
   const view = publicMessage(message);
   emit(from.username, 'message', view);
@@ -639,6 +645,14 @@ function addGroupMessage(me, group, extra) {
     ...fields,
   };
   db.messages.push(message);
+  if (message.expiresAt === null && !message.viewOnce) {
+    for (const username of group.members) {
+      if (username !== me.username) {
+        const recipient = findUser(username);
+        if (recipient) saveKeptMessageMedia(recipient, message, me);
+      }
+    }
+  }
   save();
   const view = publicMessage(message);
   for (const member of group.members) {
@@ -654,6 +668,41 @@ function addGroupMessage(me, group, extra) {
     }
   }
   return view;
+}
+
+function saveKeptMessageMedia(recipient, message, sender) {
+  if (!recipient.saveKeptMedia) return;
+  if (!Array.isArray(recipient.liveMedia)) recipient.liveMedia = [];
+  const addItem = (item) => {
+    if (recipient.liveMedia.length >= 100) return;
+    recipient.liveMedia.unshift(item);
+  };
+  if (message.file && !recipient.liveMedia.some((item) => item.id === message.file)) {
+    const file = db.files[message.file];
+    if (file) {
+      const type = file.type || message.type || '';
+      const kind = type.startsWith('image/') ? 'image'
+        : type.startsWith('video/') ? 'video'
+          : type.startsWith('audio/') ? 'audio' : 'file';
+      addItem({
+        id: message.file, kind,
+        title: message.voice ? 'Voice message' : file.name || 'Shared file',
+        at: message.at, sender: sender.username,
+      });
+    }
+  }
+  const urls = String(message.text || '').match(/https?:\/\/[^\s<>"']+/gi) || [];
+  for (const raw of urls) {
+    const value = raw.replace(/[),.!?;:]+$/, '');
+    let url;
+    try { url = new URL(value); } catch { continue; }
+    if (!['http:', 'https:'].includes(url.protocol)) continue;
+    if (recipient.liveMedia.some((item) => item.kind === 'link' && item.url === url.href)) continue;
+    addItem({
+      id: newId(), kind: 'link', title: url.hostname,
+      url: url.href, at: message.at, sender: sender.username,
+    });
+  }
 }
 
 function messageChanged(m) {
@@ -820,7 +869,11 @@ async function handleUpload(req, me, query) {
   if (used + buffer.length > STORAGE_PER_USER) fail(413, 'Your storage is full. Delete something first.');
 
   const caption = cleanText(query.get('caption'), 200);
-  const keep = () => storeFile(buffer, { owner: me.username, type, purpose });
+  const keep = () => {
+    const id = storeFile(buffer, { owner: me.username, type, purpose });
+    db.files[id].name = safeFileName(query.get('name'));
+    return id;
+  };
 
   if (purpose === 'avatar') {
     if (kind !== 'image') fail(415, 'A profile picture has to be an image.');
@@ -902,8 +955,17 @@ function canSeeFile(me, id) {
   const owner = findUser(file.owner);
   if (!owner) return false;
   if (file.purpose === 'message' || file.purpose === 'sticker') {
-    return db.messages.some((m) => m.file === id && !m.viewOnce && !m.deleted && (!m.expiresAt || m.expiresAt > Date.now())
+    const mediaMessage = db.messages.some((m) => m.file === id && !m.viewOnce && !m.deleted && (!m.expiresAt || m.expiresAt > Date.now())
       && (m.from === me.username || m.to === me.username || (m.groupId && db.groups[m.groupId]?.members.includes(me.username))));
+    if (mediaMessage) return true;
+    return Object.values(db.users).some((user) =>
+      canSeeAbout(me, user)
+      && !isBlocked(me, owner)
+      && user.liveMedia?.some((item) => item.id === id && db.messages.some((message) =>
+        message.file === id && message.from === item.sender && !message.viewOnce && !message.deleted
+        && (!message.expiresAt || message.expiresAt > Date.now())
+        && (message.to === user.username
+          || (message.groupId && db.groups[message.groupId]?.members.includes(user.username))))));
   }
   if (owner === me) return true;
   if (isBlocked(me, owner)) return false;
@@ -1369,6 +1431,12 @@ async function handleApi(req, res, url) {
     save();
     me.friends.forEach((name) => emit(name, 'refresh'));
     return sendJson(res, 200, { item });
+  }
+
+  if (method === 'POST' && first === 'live-media-settings') {
+    me.saveKeptMedia = body.enabled === true;
+    save();
+    return sendJson(res, 200, { enabled: me.saveKeptMedia });
   }
 
   if (method === 'DELETE' && first === 'live-media' && second) {

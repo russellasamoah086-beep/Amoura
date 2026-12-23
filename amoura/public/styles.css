@@ -292,6 +292,65 @@ nav button.active::before{content:"";display:inline-block;width:5px;height:18px;
 .call-action,.attach-action,.voice-action{min-width:42px;font-size:1.05rem;font-weight:700}#toast{background:#e7f5ff;color:#0a1a2a;box-shadow:0 10px 40px rgba(0,0,0,.35)}
 @media(max-width:720px){.shell{grid-template-columns:1fr}nav{background:rgba(12,21,35,.96);backdrop-filter:blur(18px)}nav button{flex:1;text-align:center}nav button.active::before{display:none}.chat-list{padding:.6rem}.chat header{min-height:68px;padding:.65rem .8rem}.messages{padding:1rem .8rem}.composer{padding:.65rem}.composer label.check{display:none}#call-layer .call{padding:1.4rem 1rem;min-height:350px}}
 
+/* Keep every tab and chat control reachable on narrow touch screens. */
+#root { height: auto; min-height: var(--app-height); overflow-x: hidden; overflow-y: auto; }
+.welcome { overflow: visible; }
+.live-media-caption { flex-wrap: wrap; }
+.live-media-caption .live-media-select { flex: none; }
+.live-media-item.selected { outline: 2px solid var(--accent); }
+@media (max-width: 720px) {
+  .welcome {
+    min-height: var(--app-height);
+    height: auto;
+    justify-content: flex-start;
+    padding: max(1.5rem, env(safe-area-inset-top)) 1.1rem max(1.5rem, env(safe-area-inset-bottom));
+  }
+  .shell { min-height: var(--app-height); height: var(--app-height); grid-template-rows: minmax(0, 1fr) auto; }
+  nav {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-auto-rows: minmax(2.5rem, auto);
+    align-items: stretch;
+    gap: .2rem;
+    padding: .35rem .4rem max(.4rem, env(safe-area-inset-bottom));
+  }
+  nav button {
+    min-width: 0;
+    width: 100%;
+    min-height: 2.5rem;
+    padding: .3rem .15rem;
+    font-size: .7rem;
+    line-height: 1.1;
+    text-align: center;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  nav button.active::before { display: none; }
+  nav .badge { font-size: .62rem; padding: 0 .25rem; }
+  main { min-height: 0; overscroll-behavior: contain; }
+  .page { min-width: 0; padding: .8rem; }
+  .box { min-width: 0; padding: .85rem; }
+  .chat-layout { min-width: 0; min-height: 0; }
+  .chat header { min-height: 0; flex-wrap: wrap; gap: .3rem; padding: .5rem; }
+  .chat header .avatar { width: 36px; height: 36px; }
+  .chat header .grow { flex: 1 1 90px; }
+  .chat header button { min-width: 2.45rem; min-height: 2.45rem; padding: .35rem; }
+  .chat-options-menu { max-width: calc(100vw - 1rem); }
+  .chat-search { margin: .35rem; width: calc(100% - .7rem); }
+  .pinned-message { min-width: 0; flex-wrap: wrap; padding: .45rem; }
+  .composer { flex-wrap: wrap; gap: .3rem; padding: .5rem; }
+  .composer > .grow { order: -1; flex: 1 1 100%; min-width: 0; }
+  .composer textarea { width: 100%; }
+  .composer > button { flex: 0 0 auto; min-width: 2.5rem; min-height: 2.6rem; padding: .4rem .55rem; }
+  .composer .message-expiry { flex: 1 1 auto; justify-content: center; min-height: 2.5rem; }
+  .composer button.primary { min-width: 4.2rem; }
+  .live-media-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); }
+  .live-media-caption { align-items: stretch; }
+  .live-media-caption > span { flex: 1 1 100%; }
+  .live-media-caption button { min-height: 2.4rem; }
+  .group-chat { width: 100%; height: calc(var(--app-height) - 190px); min-height: 280px; max-height: none; margin: .4rem auto; border-radius: 14px; }
+}
+
 
 /* Amoura signature chat studio: stickers, share sheet, circles and communities */
 .sticker-message { width: min(190px, 52vw); max-height: 190px; object-fit: contain; display: block; filter: drop-shadow(0 9px 18px rgba(0,0,0,.2)); }
