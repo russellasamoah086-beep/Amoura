@@ -8,7 +8,6 @@ const path = require('node:path');
 const root = path.join(__dirname, '..');
 const appFiles = [
   path.join(root, 'app.js'),
-  path.join(root, 'amoura', 'public', 'app.js'),
 ];
 
 for (const appFile of appFiles) {
@@ -29,7 +28,6 @@ for (const appFile of appFiles) {
 
 for (const cssFile of [
   path.join(root, 'styles.css'),
-  path.join(root, 'amoura', 'public', 'styles.css'),
 ]) {
   test(`password glasses change lens color in ${path.relative(root, cssFile)}`, () => {
     const css = fs.readFileSync(cssFile, 'utf8');
@@ -42,7 +40,6 @@ for (const cssFile of [
 
 for (const htmlFile of [
   path.join(root, 'index.html'),
-  path.join(root, 'amoura', 'public', 'index.html'),
 ]) {
   test(`mobile viewport permits zoom in ${path.relative(root, htmlFile)}`, () => {
     const html = fs.readFileSync(htmlFile, 'utf8');

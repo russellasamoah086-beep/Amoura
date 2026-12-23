@@ -7,7 +7,6 @@ const path = require('node:path');
 
 const mailModules = [
   path.join(__dirname, '..', 'mail.js'),
-  path.join(__dirname, '..', 'amoura', 'lib', 'mail.js'),
 ];
 
 function loadWithMailStub(modulePath) {

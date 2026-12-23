@@ -7,7 +7,7 @@ const test = require('node:test');
 
 const root = path.join(__dirname, '..');
 
-for (const relativePath of ['app.js', path.join('amoura', 'public', 'app.js')]) {
+for (const relativePath of ['app.js']) {
   test(`chat event listeners and vibration helpers stay in scope in ${relativePath}`, () => {
     const source = fs.readFileSync(path.join(root, relativePath), 'utf8');
     const renderChats = source.match(/async function renderChats\(main\) \{([\s\S]*?)\nfunction updatePinnedBanner/)?.[1];

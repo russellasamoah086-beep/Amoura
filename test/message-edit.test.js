@@ -7,7 +7,7 @@ const test = require('node:test');
 
 const root = path.join(__dirname, '..');
 
-for (const appFile of [path.join(root, 'app.js'), path.join(root, 'amoura', 'public', 'app.js')]) {
+for (const appFile of [path.join(root, 'app.js')]) {
   test(`editing a message submits and displays the saved text in ${path.relative(root, appFile)}`, () => {
     const source = fs.readFileSync(appFile, 'utf8');
     const edit = source.match(/function editMessage\(message\) \{([\s\S]*?)\n\}/)?.[1];

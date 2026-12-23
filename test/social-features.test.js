@@ -347,7 +347,6 @@ async function exerciseApp(appRoot, t) {
 
 test('messages expire by default, can be kept, and shared backgrounds require acceptance', { timeout: 60000 }, async (t) => {
   await t.test('root app', { timeout: 30000 }, (nested) => exerciseApp(root, nested));
-  await t.test('nested app', { timeout: 30000 }, (nested) => exerciseApp(path.join(root, 'amoura'), nested));
 });
 
 test('replies quote a message from the same chat and never keep unsent text', async (t) => {

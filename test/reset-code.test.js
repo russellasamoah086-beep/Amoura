@@ -180,7 +180,6 @@ async function exerciseReset(appRoot, t) {
   assert.equal(Object.values(db.resets).some((entry) => entry.username === 'resetuser'), false, JSON.stringify(db.resets));
 }
 
-test('password recovery sends and verifies a one-time six-digit code in both app copies', { timeout: 60000 }, async (t) => {
+test('password recovery sends and verifies a one-time six-digit code', { timeout: 60000 }, async (t) => {
   await t.test('root app', { timeout: 30000 }, (nested) => exerciseReset(root, nested));
-  await t.test('nested app', { timeout: 30000 }, (nested) => exerciseReset(path.join(root, 'amoura'), nested));
 });
