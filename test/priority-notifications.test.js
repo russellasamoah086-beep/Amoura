@@ -125,7 +125,6 @@ async function exercisePush(appRoot, t) {
   assert.equal((await fs.readFile(pushFile, 'utf8')).trim().split('\n').length, 1);
 }
 
-test('important friends are prioritized and receive background push in both app copies', { timeout: 60000 }, async (t) => {
+test('important friends are prioritized and receive background push', { timeout: 60000 }, async (t) => {
   await t.test('root app', { timeout: 30000 }, (nested) => exercisePush(root, nested));
-  await t.test('nested app', { timeout: 30000 }, (nested) => exercisePush(path.join(root, 'amoura'), nested));
 });

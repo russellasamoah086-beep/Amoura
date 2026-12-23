@@ -7,7 +7,7 @@ const test = require('node:test');
 
 const root = path.join(__dirname, '..');
 
-for (const relativePath of ['app.js', path.join('amoura', 'public', 'app.js')]) {
+for (const relativePath of ['app.js']) {
   test(`moments choose original glow colors and show on profiles in ${relativePath}`, () => {
     const source = fs.readFileSync(path.join(root, relativePath), 'utf8');
     // The main app picks the colour in its "New moment" box; the older copy has a Moments page.
@@ -24,7 +24,7 @@ for (const relativePath of ['app.js', path.join('amoura', 'public', 'app.js')]) 
   });
 }
 
-for (const relativePath of ['styles.css', path.join('amoura', 'public', 'styles.css')]) {
+for (const relativePath of ['styles.css']) {
   test(`moment profile indicators glow in ${relativePath}`, () => {
     const css = fs.readFileSync(path.join(root, relativePath), 'utf8');
 

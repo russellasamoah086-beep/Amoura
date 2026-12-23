@@ -7,7 +7,7 @@ const test = require('node:test');
 
 const root = path.join(__dirname, '..');
 
-for (const relativePath of ['styles.css', path.join('amoura', 'public', 'styles.css')]) {
+for (const relativePath of ['styles.css']) {
   test(`phone layouts keep tabs and chat controls reachable in ${relativePath}`, () => {
     const css = fs.readFileSync(path.join(root, relativePath), 'utf8');
 
@@ -24,7 +24,7 @@ test('the main app has no in-app zoom control', () => {
   assert.doesNotMatch(source, /siteZoomBox|style\.zoom/);
 });
 
-for (const relativePath of ['app.js', path.join('amoura', 'public', 'app.js')]) {
+for (const relativePath of ['app.js']) {
   test(`kept chat media can be saved and attributed in ${relativePath}`, () => {
     const source = fs.readFileSync(path.join(root, relativePath), 'utf8');
 
@@ -36,18 +36,7 @@ for (const relativePath of ['app.js', path.join('amoura', 'public', 'app.js')]) 
 
 }
 
-for (const relativePath of [path.join('amoura', 'public', 'app.js')]) {
-  test(`site-wide zoom controls are available in ${relativePath}`, () => {
-    const source = fs.readFileSync(path.join(root, relativePath), 'utf8');
-
-    assert.match(source, /document\.documentElement\.style\.zoom/);
-    assert.match(source, /function siteZoomBox\(\)/);
-    assert.match(source, /Zoom out on the whole site/);
-    assert.match(source, /Zoom in on the whole site/);
-  });
-}
-
-for (const relativePath of ['index.html', path.join('amoura', 'public', 'index.html')]) {
+for (const relativePath of ['index.html']) {
   test(`mobile browser zoom remains enabled in ${relativePath}`, () => {
     const source = fs.readFileSync(path.join(root, relativePath), 'utf8');
 

@@ -2,6 +2,16 @@
 
 A chat and interaction hub that runs in the browser and installs like an app.
 
+## Keeping the site always on (Render)
+
+Render's free web service sleeps after 15 minutes without visitors, and everything saved on it (accounts, messages, pictures) is erased each time it sleeps, restarts or redeploys. To stop both, in the Render dashboard open the Amoura service and:
+
+1. Change the instance type to **Starter** (paid, about $7 a month). Paid services do not sleep.
+2. Under **Disks**, add a disk with mount path `/var/data` and size 1 GB (about $0.25 a month).
+3. Under **Environment**, add `DATA_DIR` = `/var/data`, then save and redeploy.
+
+Do all three together. Without the disk and `DATA_DIR`, data is still erased on every deploy. Anything saved before the change does not move across.
+
 ## Run it on your computer
 1. Install Node.js 20 or newer (nodejs.org).
 2. In this folder run: `npm install` (once), then `npm start`
