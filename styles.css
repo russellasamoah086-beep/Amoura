@@ -62,20 +62,51 @@ input, textarea, select {
 }
 .password-field input {
   margin: 0;
-  padding-right: 4.5rem;
+  padding-right: 3.5rem;
 }
 .password-toggle {
   position: absolute;
-  right: .35rem;
+  right: .4rem;
   top: 50%;
   transform: translateY(-50%);
-  min-width: 3.7rem;
-  padding: .35rem .55rem;
+  width: 2.5rem;
+  height: 2.2rem;
+  padding: 0;
+  display: grid;
+  place-items: center;
   border-radius: 9px;
-  background: var(--raised);
-  color: var(--accent);
-  font-size: .78rem;
-  font-weight: 700;
+  background: transparent;
+  color: #8995a5;
+}
+.glasses-icon {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 24px;
+  height: 14px;
+}
+.glasses-icon::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  left: 10px;
+  top: 4px;
+  width: 4px;
+  height: 2px;
+  background: currentColor;
+}
+.glasses-lens {
+  width: 10px;
+  height: 10px;
+  border: 2px solid currentColor;
+  border-radius: 4px 4px 5px 5px;
+  background: #8995a544;
+  transition: color .15s ease, background-color .15s ease;
+}
+.password-visible .glasses-lens {
+  color: #58baff;
+  background: #198de966;
 }
 label { display: block; margin-bottom: .8rem; color: var(--muted); }
 label input, label textarea, label select { margin-top: .25rem; color: var(--text); }

@@ -15,10 +15,24 @@ for (const appFile of appFiles) {
   test(`password controls are available in ${path.relative(root, appFile)}`, () => {
     const source = fs.readFileSync(appFile, 'utf8');
     assert.match(source, /function passwordField\(props = \{\}\)/);
+    assert.match(source, /class: 'glasses-icon'/);
+    assert.match(source, /classList\.toggle\('password-visible', !showing\)/);
     assert.match(source, /aria-label': 'Show password'/);
     assert.match(source, /input\.type = showing \? 'password' : 'text'/);
     assert.match(source, /function applyViewportFit\(\)/);
     assert.match(source, /visualViewport/);
+  });
+}
+
+for (const cssFile of [
+  path.join(root, 'styles.css'),
+  path.join(root, 'amoura', 'public', 'styles.css'),
+]) {
+  test(`password glasses change lens color in ${path.relative(root, cssFile)}`, () => {
+    const css = fs.readFileSync(cssFile, 'utf8');
+    assert.match(css, /\.glasses-lens\s*\{/);
+    assert.match(css, /\.password-visible \.glasses-lens\s*\{/);
+    assert.match(css, /#58baff/);
   });
 }
 
