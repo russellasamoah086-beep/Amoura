@@ -1694,11 +1694,12 @@ function connect() {
   on('refresh', () => refresh().catch(() => {}));
   on('call', (event) => Calls.onEvent(event));
   stream.onerror = () => {
-    // The browser retries by itself. If our session is gone, go to sign in.
-    api('/api/state').catch(() => {});
+    // Don't poll /api/state here - EventSource already retries by itself,
+    // and polling on every error creates an infinite 401 loop.
+    // Only sign out if we actually had a session.
+    if (state) signedOut();
   };
 }
-
 // ----------------------------------------------------- shared from apps ---
 
 // sw.js parks a picture shared from another app here until you choose who gets it.
