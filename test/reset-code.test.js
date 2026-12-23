@@ -112,7 +112,15 @@ async function exerciseReset(appRoot, t) {
   const resetPage = await fetch(`http://127.0.0.1:${port}/reset-password?username=resetuser`);
   assert.equal(resetPage.status, 200);
   assert.match(await resetPage.text(), /<html/i);
-  const forgot = await api(port, forgotPath, { method: 'POST', body: { username: 'resetuser' } });
+  const wrongRecipient = await api(port, forgotPath, {
+    method: 'POST', body: { username: 'resetuser', email: 'wrong@example.test' },
+  });
+  assert.equal(wrongRecipient.response.status, 200);
+  assert.match(wrongRecipient.data.message, /username and recovery email match/i);
+  await assert.rejects(fs.access(mailFile), { code: 'ENOENT' });
+  const forgot = await api(port, forgotPath, {
+    method: 'POST', body: { username: 'resetuser', email: 'RECOVERY@example.test' },
+  });
   assert.equal(forgot.response.status, 200, `${JSON.stringify(forgot.data)}\n${output}`);
   assert.match(forgot.data.message, /six-digit reset code/);
   const sent = JSON.parse((await fs.readFile(mailFile, 'utf8')).trim().split('\n')[0]);
@@ -130,7 +138,9 @@ async function exerciseReset(appRoot, t) {
   const legacyCookie = legacyLogin.response.headers.get('set-cookie').split(';')[0];
   const legacyState = await api(port, '/api/state', { cookie: legacyCookie });
   assert.equal(legacyState.data.me.email, 'legacy-recovery@example.test');
-  const legacyForgot = await api(port, forgotPath, { method: 'POST', body: { username: 'legacyuser' } });
+  const legacyForgot = await api(port, forgotPath, {
+    method: 'POST', body: { username: 'legacyuser', email: 'LEGACY-RECOVERY@example.test' },
+  });
   assert.equal(legacyForgot.response.status, 200, JSON.stringify(legacyForgot.data));
   const sentMessages = (await fs.readFile(mailFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
   assert.equal(sentMessages.find((message) => message.to === 'legacy-recovery@example.test')?.to, 'legacy-recovery@example.test');

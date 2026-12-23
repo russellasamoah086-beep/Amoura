@@ -35,7 +35,7 @@ Names like "admin" and "support" cannot be registered.
 3. In the same Security area, search for "App passwords" and create one called Amoura.
    Google shows 16 letters. Spaces do not matter.
 4. Set `EMAIL_USER` (the Gmail address), `EMAIL_PASS` (the 16-character Google App Password without spaces), and `APP_URL` (your deployed site URL). Amoura sends through `smtp.gmail.com` on port 587.
-5. New accounts save their unique recovery email at signup. Existing accounts without one can enter it at sign-in; it is saved after the password is verified and only when the email is not already tied to another account. Users can update it under My profile. Usernames are unique, and reset codes go to the email saved for that username.
+5. New accounts save their unique recovery email at signup. Existing accounts without one can enter it at sign-in; it is saved after the password is verified and only when the email is not already tied to another account. Users can update it under My profile. On password reset, enter both the username and its saved email; codes are only sent when the two match, and the reset page confirms the address entered.
 Codes work once and expire after an hour. If Gmail rejects the message, the page reports a send failure instead of claiming the code was sent. Successful deliveries are recorded in Render Logs. Gmail limits sending to about 500 emails a day.
 
 ### Priority messages and device access

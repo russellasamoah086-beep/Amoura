@@ -19,6 +19,9 @@ for (const appFile of appFiles) {
     assert.match(source, /classList\.toggle\('password-visible', !showing\)/);
     assert.match(source, /aria-label': 'Show password'/);
     assert.match(source, /input\.type = showing \? 'password' : 'text'/);
+    assert.match(source, /Recovery email \/ Gmail address/);
+    assert.match(source, /email: email\.value/);
+    assert.match(source, /code will be sent to \$\{recipient\}/);
     assert.match(source, /function applyViewportFit\(\)/);
     assert.match(source, /visualViewport/);
   });
@@ -32,6 +35,7 @@ for (const cssFile of [
     const css = fs.readFileSync(cssFile, 'utf8');
     assert.match(css, /\.glasses-lens\s*\{/);
     assert.match(css, /\.password-visible \.glasses-lens\s*\{/);
+    assert.match(css, /\.password-toggle:hover,\s*\.password-toggle:active\s*\{\s*transform:\s*translateY\(-50%\)/);
     assert.match(css, /#58baff/);
   });
 }

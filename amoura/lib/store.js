@@ -20,6 +20,9 @@ const emptyDatabase = () => ({
   messages: [], // every chat message
   chatBackgrounds: {}, // accepted background color per direct conversation
   chatBackgroundRequests: {}, // pending mutual-consent requests per conversation
+  chatSettings: {}, // per-user archive, mute, clear, rename and image preferences
+  chatPins: {}, // shared pinned message id per conversation
+  scheduledMessages: [],
   groups: {},   // group chats and communities
   stories: [],  // 24-hour "moments"
   files: {},    // fileId -> { owner, type, purpose }

@@ -23,8 +23,10 @@ const SESSION_DAYS = 30;
 const DAY = 24 * 60 * 60 * 1000;
 const LOCATION_LIFETIME = 60 * 60 * 1000; // a shared location fades after 1 hour
 const CHAT_BACKGROUNDS = ['#173a2f', '#203c62', '#512e4a', '#51402a', '#37424b'];
+const MOMENT_COLORS = new Set(CHAT_BACKGROUNDS);
+const DEFAULT_MOMENT_COLOR = CHAT_BACKGROUNDS[1];
 const MB = 1024 * 1024;
-const UPLOAD_LIMITS = { avatar: 5 * MB, gallery: 40 * MB, story: 40 * MB, message: 40 * MB, sticker: 12 * MB };
+const UPLOAD_LIMITS = { avatar: 5 * MB, gallery: 40 * MB, story: 40 * MB, message: 40 * MB, sticker: 12 * MB, 'live-media': 40 * MB, 'chat-image': 5 * MB };
 const STORAGE_PER_USER = 500 * MB;
 const REACTIONS = ['❤️', '😂', '😮', '😢', '👍', '🔥'];
 const REPORT_REASONS = [
@@ -50,6 +52,7 @@ const hasVapidSetting = vapidSettings.some(Boolean);
 if (hasVapidSetting && !vapidSettings.every(Boolean)) {
   throw new Error('Set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT together to enable push notifications.');
 }
+
 const PUSH_ENABLED = hasVapidSetting;
 if (PUSH_ENABLED) webPush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 
@@ -159,7 +162,10 @@ function openStream(req, res, me, clientId) {
     }
     // Give a flaky connection a few seconds before hanging up its call.
     setTimeout(() => {
-      if (!connections.get(me.username)?.has(clientId)) endCallsOfClient(me.username, clientId);
+      if (!connections.get(me.username)?.has(clientId)) {
+        endCallsOfClient(me.username, clientId);
+        removeGroupVoiceParticipant(me.username, clientId);
+      }
     }, 8000);
   });
 }
@@ -167,6 +173,52 @@ function openStream(req, res, me, clientId) {
 // ------------------------------------------------------------------ calls ---
 
 const calls = new Map(); // callId -> call
+const groupVoiceRooms = new Map(); // group id -> { participants: Map(username -> clientId) }
+
+function removeGroupVoiceParticipant(username, clientId = null) {
+  for (const [groupId, room] of groupVoiceRooms) {
+    const currentClient = room.participants.get(username);
+    if (currentClient === undefined || (clientId && currentClient !== clientId)) continue;
+    room.participants.delete(username);
+    for (const [other] of room.participants) emit(other, 'group-call', { type: 'leave', groupId, username });
+    if (!room.participants.size) groupVoiceRooms.delete(groupId);
+  }
+}
+
+function handleGroupCall(me, body) {
+  const clientId = cleanText(body.client, 64);
+  if (!connections.get(me.username)?.has(clientId)) fail(409, 'Still connecting. Try again in a moment.');
+  const group = groupFor(me, cleanText(body.groupId, 64));
+  let room = groupVoiceRooms.get(group.id);
+  if (body.action === 'join') {
+    removeGroupVoiceParticipant(me.username);
+    room = groupVoiceRooms.get(group.id);
+    if (!room) {
+      room = { participants: new Map() };
+      groupVoiceRooms.set(group.id, room);
+    }
+    if (!room.participants.has(me.username) && room.participants.size >= 12) {
+      fail(409, 'This group voice chat has reached its 12-person limit.');
+    }
+    room.participants.set(me.username, clientId);
+    for (const [username] of room.participants) {
+      if (username !== me.username) emit(username, 'group-call', { type: 'join', groupId: group.id, username: me.username });
+    }
+    return { participants: [...room.participants.keys()].filter((username) => username !== me.username) };
+  }
+  if (!room || room.participants.get(me.username) !== clientId) fail(404, 'You are not in this group voice chat.');
+  if (body.action === 'leave') {
+    removeGroupVoiceParticipant(me.username, clientId);
+    return {};
+  }
+  if (body.action === 'signal') {
+    const recipient = room.participants.get(body.to);
+    if (!recipient || !body.data || typeof body.data !== 'object') fail(404, 'That person is not in the voice chat.');
+    emit(body.to, 'group-call', { type: 'signal', groupId: group.id, username: me.username, data: body.data }, recipient);
+    return {};
+  }
+  fail(400, 'Unknown group voice action.');
+}
 
 function finishCall(call, reason, exceptClient) {
   clearTimeout(call.ringTimer);
@@ -319,6 +371,17 @@ function relationship(me, other) {
 const canSeeAbout = (viewer, owner) =>
   viewer === owner || (!isBlocked(viewer, owner) && (owner.aboutVisibility === 'everyone' || areFriends(viewer, owner)));
 
+function publicLiveMedia(user) {
+  return (user.liveMedia || []).filter((item) => item.kind === 'link' || db.files[item.id]).map((item) => ({
+    id: item.id,
+    kind: item.kind,
+    title: item.title,
+    at: item.at,
+    url: item.kind === 'link' ? item.url : `/media/${item.id}`,
+    type: item.kind === 'link' ? '' : db.files[item.id]?.type || '',
+  }));
+}
+
 function profile(me, user) {
   const visible = canSeeAbout(me, user);
   return {
@@ -337,6 +400,7 @@ function profile(me, user) {
           liked: item.likes.includes(me.username),
         }))
       : [],
+    liveMedia: visible ? publicLiveMedia(user) : [],
   };
 }
 
@@ -360,18 +424,44 @@ function publicMessage(m) {
 
 const between = (m, a, b) => (m.from === a && m.to === b) || (m.from === b && m.to === a);
 
+const directChatKey = (a, b) => `direct:${chatKey(a, b)}`;
+const groupChatKey = (id) => `group:${id}`;
+
+function chatSettingsFor(user, key) {
+  const stored = db.chatSettings?.[user.username]?.[key] || {};
+  return {
+    archived: Boolean(stored.archived),
+    muted: Boolean(stored.muted),
+    clearedAt: Number(stored.clearedAt) || 0,
+    title: stored.title || '',
+    image: stored.imageId && db.files[stored.imageId] ? `/media/${stored.imageId}` : null,
+    pinnedMessageId: db.chatPins?.[key] || null,
+  };
+}
+
+function updateChatSettings(user, key, updates) {
+  if (!db.chatSettings) db.chatSettings = {};
+  if (!db.chatSettings[user.username]) db.chatSettings[user.username] = {};
+  const current = db.chatSettings[user.username][key] || {};
+  db.chatSettings[user.username][key] = { ...current, ...updates };
+  save();
+  return chatSettingsFor(user, key);
+}
+
 function appState(me) {
   const friends = me.friends.map(findUser).filter((u) => u && !u.suspended).map((friend) => {
+    const chat = chatSettingsFor(me, directChatKey(me.username, friend.username));
     let last = null;
     let unread = 0;
     for (const m of db.messages) {
-      if (!between(m, me.username, friend.username)) continue;
+      if (!between(m, me.username, friend.username) || m.at <= chat.clearedAt) continue;
       last = m;
       if (m.to === me.username && !m.read) unread++;
     }
     return {
       ...card(friend), unread, last: last ? publicMessage(last) : null,
       important: Array.isArray(me.importantFriends) && me.importantFriends.includes(friend.username),
+      chat,
     };
   });
 
@@ -381,6 +471,7 @@ function appState(me) {
     .map((s) => ({
       id: s.id, user: card(findUser(s.owner)), url: `/media/${s.file}`,
       type: db.files[s.file]?.type || '', caption: s.caption, at: s.at,
+      color: MOMENT_COLORS.has(s.color) ? s.color : DEFAULT_MOMENT_COLOR,
     }));
 
   const cards = (names) => names.map(findUser).filter((u) => u && !u.suspended).map(card);
@@ -388,6 +479,7 @@ function appState(me) {
     me: {
       ...card(me), bio: me.bio, aboutVisibility: me.aboutVisibility,
       locationSharing: me.locationSharing,
+      liveMedia: publicLiveMedia(me),
       email: me.email || '', admin: isAdmin(me), canEmail: mail.enabled,
       importantFriends: Array.isArray(me.importantFriends) ? me.importantFriends : [],
       pushEnabled: PUSH_ENABLED, pushPublicKey: PUSH_ENABLED ? VAPID_PUBLIC_KEY : '',
@@ -473,13 +565,15 @@ function addMessage(from, to, extra) {
   emit(from.username, 'message', view);
   emit(to.username, 'message', view);
   const important = Array.isArray(to.importantFriends) && to.importantFriends.includes(from.username);
-  sendPush(to.username, {
-    title: `${important ? '★ ' : ''}${from.name}`,
-    body: important && message.text ? message.text.slice(0, 180) : 'You have a new message.',
-    url: `/#chat/${encodeURIComponent(from.username)}`,
-    tag: `amoura-${message.id}`,
-    important,
-  });
+  if (!chatSettingsFor(to, directChatKey(to.username, from.username)).muted) {
+    sendPush(to.username, {
+      title: `${important ? '★ ' : ''}${from.name}`,
+      body: important && message.text ? message.text.slice(0, 180) : 'You have a new message.',
+      url: `/#chat/${encodeURIComponent(from.username)}`,
+      tag: `amoura-${message.id}`,
+      important,
+    });
+  }
   return view;
 }
 
@@ -528,6 +622,12 @@ function publicGroup(group) {
   };
 }
 
+function publicGroupFor(user, group) {
+  const chat = chatSettingsFor(user, groupChatKey(group.id));
+  const last = db.messages.filter((message) => message.groupId === group.id && message.at > chat.clearedAt).slice(-1)[0];
+  return { ...publicGroup(group), chat, last: last ? publicMessage(last) : null };
+}
+
 function addGroupMessage(me, group, extra) {
   const at = Date.now();
   const { disappearAfter, ...fields } = extra;
@@ -541,7 +641,18 @@ function addGroupMessage(me, group, extra) {
   db.messages.push(message);
   save();
   const view = publicMessage(message);
-  for (const member of group.members) emit(member, 'group-message', view);
+  for (const member of group.members) {
+    emit(member, 'group-message', view);
+    const recipient = findUser(member);
+    if (recipient && member !== me.username && !chatSettingsFor(recipient, groupChatKey(group.id)).muted) {
+      sendPush(member, {
+        title: group.name,
+        body: 'You have a new group message.',
+        url: `/#group/${encodeURIComponent(group.id)}`,
+        tag: `amoura-${message.id}`,
+      });
+    }
+  }
   return view;
 }
 
@@ -553,9 +664,16 @@ function messageChanged(m) {
   else emit(m.to, 'message-update', view);
 }
 
+function clearPinIfMessage(messageId) {
+  for (const [key, pinnedId] of Object.entries(db.chatPins || {})) {
+    if (pinnedId === messageId) delete db.chatPins[key];
+  }
+}
+
 function expireMessages(now = Date.now()) {
   const expired = db.messages.filter((message) => message.expiresAt && message.expiresAt <= now);
   for (const message of expired) {
+    clearPinIfMessage(message.id);
     deleteFile(message.file);
     remove(db.messages, message);
     const recipients = message.groupId
@@ -626,6 +744,29 @@ function sniffType(buf, claimed) {
   return null;
 }
 
+function liveMediaType(buf, claimed) {
+  const detected = sniffType(buf, claimed);
+  if (detected) return detected;
+  if (buf.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf';
+  const type = String(claimed || '').split(';', 1)[0].trim().toLowerCase();
+  if (['text/plain', 'text/csv'].includes(type)
+    && !buf.subarray(0, Math.min(buf.length, 8192)).includes(0)) return type;
+  if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b
+    && [0x03, 0x05, 0x07].includes(buf[2]) && [0x04, 0x06, 0x08].includes(buf[3])) {
+    return [
+      'application/zip',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    ].includes(type) ? type : 'application/zip';
+  }
+  return 'application/octet-stream';
+}
+
+function safeFileName(value) {
+  return cleanText(value, 120).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || 'download';
+}
+
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -666,7 +807,10 @@ async function handleUpload(req, me, query) {
   rateLimit(`upload:${me.username}`, 60, 10 * 60 * 1000);
 
   const buffer = await readBody(req, UPLOAD_LIMITS[purpose]);
-  const type = sniffType(buffer, req.headers['content-type'] || '');
+  if (purpose === 'live-media' && !buffer.length) fail(400, 'Choose a non-empty file.');
+  const type = purpose === 'live-media'
+    ? liveMediaType(buffer, req.headers['content-type'] || '')
+    : sniffType(buffer, req.headers['content-type'] || '');
   if (!type) fail(415, 'Please use JPG, PNG, GIF, WEBP, MP4, MOV or WEBM files.');
   const kind = type.split('/')[0];
 
@@ -689,7 +833,9 @@ async function handleUpload(req, me, query) {
     me.gallery.unshift({ id: keep(), caption, likes: [] });
   } else if (purpose === 'story') {
     if (kind === 'audio') fail(415, 'Add a picture or a video.');
-    db.stories.push({ id: newId(), owner: me.username, file: keep(), caption, at: Date.now() });
+    const color = query.get('color') || DEFAULT_MOMENT_COLOR;
+    if (!MOMENT_COLORS.has(color)) fail(400, 'Choose one of the original moment colors.');
+    db.stories.push({ id: newId(), owner: me.username, file: keep(), caption, color, at: Date.now() });
   } else if (purpose === 'sticker') {
     if (kind !== 'image') fail(415, 'A sticker must be an image.');
     const to = query.get('to');
@@ -702,6 +848,33 @@ async function handleUpload(req, me, query) {
       const friend = requireFriend(me, to);
       addMessage(me, friend, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0' });
     }
+    return {};
+  } else if (purpose === 'live-media') {
+    if (!Array.isArray(me.liveMedia)) me.liveMedia = [];
+    if (me.liveMedia.length >= 100) fail(409, 'Your Live Media library holds 100 items. Remove one first.');
+    const id = keep();
+    const name = safeFileName(query.get('name'));
+    db.files[id].name = name;
+    me.liveMedia.unshift({
+      id,
+      kind: ['image', 'video', 'audio'].includes(kind) ? kind : 'file',
+      title: name,
+      at: Date.now(),
+    });
+  } else if (purpose === 'chat-image') {
+    if (kind !== 'image') fail(415, 'A chat image has to be an image.');
+    const groupId = query.get('group');
+    let chatId;
+    if (groupId) {
+      groupFor(me, groupId);
+      chatId = groupChatKey(groupId);
+    } else {
+      chatId = directChatKey(me.username, requireFriend(me, query.get('to')).username);
+    }
+    const current = db.chatSettings?.[me.username]?.[chatId] || {};
+    const imageId = keep();
+    updateChatSettings(me, chatId, { imageId });
+    deleteFile(current.imageId);
     return {};
   } else {
     const groupId = query.get('group');
@@ -736,6 +909,8 @@ function canSeeFile(me, id) {
   if (isBlocked(me, owner)) return false;
   if (file.purpose === 'avatar') return true;
   if (file.purpose === 'gallery') return canSeeAbout(me, owner);
+  if (file.purpose === 'live-media') return canSeeAbout(me, owner)
+    && (owner.liveMedia || []).some((item) => item.id === id);
   return areFriends(me, owner) && db.stories.some((s) => s.file === id && s.at > Date.now() - DAY);
 }
 
@@ -750,6 +925,10 @@ function sendMedia(req, res, me, id) {
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'private, no-cache',
   };
+  if (db.files[id].purpose === 'live-media' && !/^(image|video|audio)\//.test(db.files[id].type)) {
+    const filename = safeFileName(db.files[id].name).replace(/[^a-zA-Z0-9._ -]/g, '_');
+    headers['Content-Disposition'] = `attachment; filename="${filename}"`;
+  }
   let start = 0;
   let end = stat.size - 1;
   const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
@@ -837,6 +1016,7 @@ function suspendUser(user) {
   user.suspended = true;
   dropSessions(user.username);
   endCallsOf(user.username, 'Call ended.');
+  removeGroupVoiceParticipant(user.username);
   closeTabs(user.username, 'Your account has been suspended.');
   closeOpenReports(user.username, 'Account suspended.');
   save();
@@ -846,7 +1026,9 @@ function suspendUser(user) {
 // Removes a person and everything of theirs, including the files in their chats.
 function eraseUser(user) {
   const name = user.username;
+  db.scheduledMessages = (db.scheduledMessages || []).filter((item) => item.from !== name && item.to !== name);
   endCallsOf(name, 'The other person left Amoura.');
+  removeGroupVoiceParticipant(name);
   delete db.pushSubscriptions?.[name];
 
   const kept = [];
@@ -994,11 +1176,15 @@ async function handleApi(req, res, url) {
     if (!APP_URL) fail(503, 'APP_URL must be configured before reset-page links can be sent.');
     const body = await readJson(req);
     const username = cleanText(body.username, 40).toLowerCase().replace(/^@/, '');
+    const emailWasProvided = has(body, 'email');
+    const requestedEmail = emailWasProvided ? cleanEmail(body.email) : '';
     const user = findUser(username);
     // Always return the same response to prevent account enumeration.
-    const answer = { message: 'If that account has a recovery email, a six-digit reset code will be sent. It expires in one hour. Check your inbox and spam folder; if it does not arrive, ask the site owner to check the mail settings.' };
+    const answer = { message: 'If the username and recovery email match an account, a six-digit reset code will be sent to its saved address. It expires in one hour. Check your inbox and spam folder; if it does not arrive, ask the site owner to check the mail settings.' };
     try { rateLimit(`forgot-user:${username}`, 3, 60 * 60 * 1000); } catch { return sendJson(res, 200, answer); }
-    if (user && user.email && !user.suspended) {
+    const emailMatches = !emailWasProvided
+      || Boolean(requestedEmail && user?.email && user.email.trim().toLowerCase() === requestedEmail);
+    if (user && user.email && emailMatches && !user.suspended) {
       for (const [key, entry] of Object.entries(db.resets)) if (entry.username === username) delete db.resets[key];
       const code = String(crypto.randomInt(100000, 1000000));
       const codeKey = sha256(`reset-code:${username}:${code}`);
@@ -1078,14 +1264,28 @@ async function handleApi(req, res, url) {
     if (first === 'events') return openStream(req, res, me, cleanText(url.searchParams.get('client'), 64) || newId());
     if (first === 'state') {
       expireMessages();
-      return sendJson(res, 200, { ...appState(me), groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map(publicGroup) });
+      return sendJson(res, 200, {
+        ...appState(me),
+        groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map((group) => publicGroupFor(me, group)),
+      });
     }
-    if (first === 'groups' && !second) return sendJson(res, 200, { groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map(publicGroup) });
+    if (first === 'groups' && !second) return sendJson(res, 200, {
+      groups: Object.values(db.groups).filter((g) => g.members.includes(me.username)).map((group) => publicGroupFor(me, group)),
+    });
     if (first === 'groups' && second === 'discover') return sendJson(res, 200, { groups: Object.values(db.groups).filter((g) => g.kind === 'community' && !g.members.includes(me.username)).slice(0, 100).map(publicGroup) });
     if (first === 'groups' && second && third === 'messages') {
       expireMessages();
       const group = groupFor(me, second);
-      return sendJson(res, 200, { messages: db.messages.filter((m) => m.groupId === group.id).slice(-300).map(publicMessage), group: publicGroup(group) });
+      const key = groupChatKey(group.id);
+      const settings = chatSettingsFor(me, key);
+      const messages = db.messages.filter((m) => m.groupId === group.id && m.at > settings.clearedAt);
+      const pinnedMessage = messages.find((m) => m.id === settings.pinnedMessageId);
+      return sendJson(res, 200, {
+        messages: messages.slice(-300).map(publicMessage),
+        group: publicGroupFor(me, group),
+        settings,
+        pinnedMessage: pinnedMessage ? publicMessage(pinnedMessage) : null,
+      });
     }
     if (first === 'ice') return sendJson(res, 200, { iceServers: await iceServers() });
     if (first === 'admin') {
@@ -1116,13 +1316,18 @@ async function handleApi(req, res, url) {
     if (first === 'messages' && second) {
       expireMessages();
       const friend = requireFriend(me, second);
-      const list = db.messages.filter((m) => between(m, me.username, friend.username)).slice(-200);
-      const key = chatKey(me.username, friend.username);
-      const request = db.chatBackgroundRequests[key];
+      const key = directChatKey(me.username, friend.username);
+      const settings = chatSettingsFor(me, key);
+      const list = db.messages.filter((m) => between(m, me.username, friend.username) && m.at > settings.clearedAt);
+      const backgroundKey = chatKey(me.username, friend.username);
+      const request = db.chatBackgroundRequests[backgroundKey];
+      const pinnedMessage = list.find((m) => m.id === settings.pinnedMessageId);
       return sendJson(res, 200, {
-        messages: list.map(publicMessage),
-        background: db.chatBackgrounds[key] || null,
+        messages: list.slice(-200).map(publicMessage),
+        background: db.chatBackgrounds[backgroundKey] || null,
         backgroundRequest: request?.to === me.username ? { from: request.from, color: request.color } : null,
+        settings,
+        pinnedMessage: pinnedMessage ? publicMessage(pinnedMessage) : null,
       });
     }
   }
@@ -1145,6 +1350,83 @@ async function handleApi(req, res, url) {
   }
 
   const body = await readJson(req);
+
+  if (method === 'POST' && first === 'live-media' && second === 'link') {
+    if (!Array.isArray(me.liveMedia)) me.liveMedia = [];
+    if (me.liveMedia.length >= 100) fail(409, 'Your Live Media library holds 100 items. Remove one first.');
+    const raw = cleanText(body.url, 2048);
+    let link;
+    try { link = new URL(raw); } catch { fail(400, 'Enter a valid web link.'); }
+    if (!['http:', 'https:'].includes(link.protocol) || link.username || link.password) {
+      fail(400, 'Enter a valid http or https link.');
+    }
+    const item = {
+      id: newId(), kind: 'link',
+      title: cleanText(body.title, 100) || link.hostname,
+      url: link.href, at: Date.now(),
+    };
+    me.liveMedia.unshift(item);
+    save();
+    me.friends.forEach((name) => emit(name, 'refresh'));
+    return sendJson(res, 200, { item });
+  }
+
+  if (method === 'DELETE' && first === 'live-media' && second) {
+    const items = me.liveMedia || [];
+    const item = items.find((entry) => entry.id === second);
+    if (!item) fail(404, 'Live Media item not found.');
+    remove(items, item);
+    if (db.files[item.id]?.purpose === 'live-media') deleteFile(item.id);
+    save();
+    me.friends.forEach((name) => emit(name, 'refresh'));
+    return sendJson(res, 200, {});
+  }
+
+  if (method === 'POST' && first === 'chat-settings' && second && third) {
+    let key;
+    let recipients;
+    if (second === 'direct') {
+      const friend = requireFriend(me, third);
+      key = directChatKey(me.username, friend.username);
+      recipients = [me.username, friend.username];
+    } else if (second === 'group') {
+      const group = groupFor(me, third);
+      key = groupChatKey(group.id);
+      recipients = group.members;
+    } else {
+      fail(404, 'Chat not found.');
+    }
+
+    if (body.action === 'pin') {
+      const message = body.messageId ? db.messages.find((item) => item.id === body.messageId) : null;
+      if (body.messageId && (!message || message.deleted || (message.expiresAt && message.expiresAt <= Date.now()))) {
+        fail(404, 'Message not found in this chat.');
+      }
+      if (message && (second === 'group' ? message.groupId !== third : !between(message, me.username, third))) {
+        fail(404, 'Message not found in this chat.');
+      }
+      if (!db.chatPins) db.chatPins = {};
+      if (message) db.chatPins[key] = message.id;
+      else delete db.chatPins[key];
+      save();
+      recipients.forEach((name) => emit(name, 'refresh'));
+      return sendJson(res, 200, { pinnedMessageId: message?.id || null });
+    }
+
+    const updates = {};
+    if (body.action === 'archive' || body.action === 'mute') {
+      updates[body.action === 'archive' ? 'archived' : 'muted'] = body.value === true;
+    } else if (body.action === 'rename') {
+      updates.title = cleanText(body.value, 48);
+    } else if (body.action === 'clear') {
+      updates.clearedAt = Date.now();
+    } else {
+      fail(400, 'Unknown chat setting.');
+    }
+    const settings = updateChatSettings(me, key, updates);
+    recipients.forEach((name) => emit(name, 'refresh'));
+    return sendJson(res, 200, { settings });
+  }
 
   if (method === 'POST' && first === 'chat-background' && second) {
     const friend = requireFriend(me, second);
@@ -1208,6 +1490,22 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, addGroupMessage(me, group, {
       text, sticker: sticker || null, disappearAfter: body.disappearAfter !== false,
     }));
+  }
+
+  if (method === 'POST' && first === 'groups' && second && third === 'schedule') {
+    const group = groupFor(me, second);
+    rateLimit(`schedule:${me.username}`, 40, 60 * 60 * 1000);
+    const text = cleanText(body.text, 4000);
+    const scheduledAt = Date.parse(body.scheduledAt);
+    if (!text) fail(400, 'Write a message first.');
+    if (!Number.isFinite(scheduledAt) || scheduledAt < Date.now() + 60 * 1000
+      || scheduledAt > Date.now() + 30 * DAY) fail(400, 'Choose a time between one minute and 30 days from now.');
+    db.scheduledMessages.push({
+      id: newId(), from: me.username, groupId: group.id,
+      text, at: scheduledAt, disappearAfter: body.disappearAfter !== false,
+    });
+    save();
+    return sendJson(res, 200, { scheduledAt });
   }
 
   if (method === 'POST' && first === 'groups' && second && third === 'join') {
@@ -1378,6 +1676,19 @@ async function handleApi(req, res, url) {
     const friend = requireFriend(me, second);
     rateLimit(`message:${me.username}`, 120, 60 * 1000);
     const text = cleanText(body.text, 4000);
+    if (third === 'schedule') {
+      rateLimit(`schedule:${me.username}`, 40, 60 * 60 * 1000);
+      const scheduledAt = Date.parse(body.scheduledAt);
+      if (!text) fail(400, 'Write a message first.');
+      if (!Number.isFinite(scheduledAt) || scheduledAt < Date.now() + 60 * 1000
+        || scheduledAt > Date.now() + 30 * DAY) fail(400, 'Choose a time between one minute and 30 days from now.');
+      db.scheduledMessages.push({
+        id: newId(), from: me.username, to: friend.username,
+        text, at: scheduledAt, disappearAfter: body.disappearAfter !== false,
+      });
+      save();
+      return sendJson(res, 200, { scheduledAt });
+    }
     let recommended = null;
     if (body.recommend) {
       const person = otherUser(me, body.recommend);
@@ -1418,6 +1729,7 @@ async function handleApi(req, res, url) {
   if (method === 'DELETE' && first === 'message' && second) {
     const m = myMessage(me, second);
     if (m.from !== me.username) fail(403, 'You can only unsend your own messages.');
+    clearPinIfMessage(m.id);
     deleteFile(m.file);
     Object.assign(m, { deleted: true, text: '', file: null, card: null, reactions: {} });
     messageChanged(m);
@@ -1453,6 +1765,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, {});
   }
 
+  if (method === 'POST' && first === 'group-call') return sendJson(res, 200, handleGroupCall(me, body));
   if (method === 'POST' && first === 'call') return sendJson(res, 200, handleCall(me, body));
 
   fail(404, 'Not found.');
@@ -1510,6 +1823,28 @@ async function handleRequest(req, res) {
 
 // ------------------------------------------------------------ housekeeping ---
 
+function processScheduledMessages(now = Date.now()) {
+  const due = (db.scheduledMessages || []).filter((message) => message.at <= now);
+  if (!due.length) return;
+  for (const scheduled of due) {
+    remove(db.scheduledMessages, scheduled);
+    try {
+      const sender = findUser(scheduled.from);
+      if (!sender || sender.suspended) continue;
+      if (scheduled.groupId) {
+        const group = groupFor(sender, scheduled.groupId);
+        addGroupMessage(sender, group, { text: scheduled.text, disappearAfter: scheduled.disappearAfter });
+      } else {
+        const friend = requireFriend(sender, scheduled.to);
+        addMessage(sender, friend, { text: scheduled.text, disappearAfter: scheduled.disappearAfter });
+      }
+    } catch (error) {
+      console.error('Could not deliver a scheduled message:', error.message);
+    }
+  }
+  save();
+}
+
 function tidyUp() {
   const now = Date.now();
   expireMessages(now);
@@ -1531,6 +1866,7 @@ function tidyUp() {
 }
 tidyUp();
 setInterval(tidyUp, 60 * 1000).unref();
+setInterval(processScheduledMessages, 5000).unref();
 
 // Camera, microphone and GPS need HTTPS everywhere except on localhost.
 const { TLS_KEY, TLS_CERT } = process.env;
