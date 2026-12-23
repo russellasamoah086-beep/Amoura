@@ -1458,11 +1458,13 @@ async function handleRequest(req, res) {
       res.writeHead(204);
       return res.end();
     }
-    if (req.method === 'GET' && has(STATIC_FILES, url.pathname)) {
-      const [file, type] = STATIC_FILES[url.pathname];
-      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
-      return res.end(fs.readFileSync(path.join(PUBLIC_DIR, file)));
-    }
+  if (req.method === 'GET' && has(STATIC_FILES, url.pathname)) {
+    const [file, type] = STATIC_FILES[url.pathname];
+    const fullPath = path.join(PUBLIC_DIR, file);
+    if (!fs.existsSync(fullPath)) return fail(404, 'Not found.');
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+    return res.end(fs.readFileSync(fullPath));
+  }
     fail(404, 'Not found.');
   } catch (error) {
     if (!(error instanceof HttpError)) console.error(error);
