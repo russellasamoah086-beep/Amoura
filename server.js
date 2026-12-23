@@ -514,8 +514,10 @@ function appState(me) {
     const chat = chatSettingsFor(me, directChatKey(me.username, friend.username));
     let last = null;
     let unread = 0;
+    const now = Date.now();
     for (const m of db.messages) {
       if (!between(m, me.username, friend.username) || m.at <= chat.clearedAt) continue;
+      if (m.expiresAt && m.expiresAt <= now) continue;
       last = m;
       if (m.to === me.username && !m.read) unread++;
     }
@@ -620,7 +622,7 @@ function addMessage(from, to, extra) {
     id: newId(), from: from.username, to: to.username, at,
     text: '', file: null, type: null, voice: false, card: null,
     viewOnce: false, opened: false, read: false, deleted: false, reactions: {},
-    expiresAt: disappearAfter === false ? null : at + DAY,
+    expiresAt: disappearAfter === true ? at + DAY : null,
     ...fields,
   };
   db.messages.push(message);
@@ -701,7 +703,7 @@ function addGroupMessage(me, group, extra) {
     id: newId(), from: me.username, to: null, groupId: group.id, at,
     text: '', file: null, type: null, voice: false, card: null,
     viewOnce: false, opened: false, read: false, deleted: false, reactions: {},
-    expiresAt: disappearAfter === false ? null : at + DAY,
+    expiresAt: disappearAfter === true ? at + DAY : null,
     ...fields,
   };
   db.messages.push(message);
@@ -953,13 +955,15 @@ async function handleUpload(req, me, query) {
     if (kind !== 'image') fail(415, 'A sticker must be an image.');
     const to = query.get('to');
     const groupId = query.get('group');
+    // Check the destination before saving, so a refused upload leaves no file behind.
+    const target = groupId ? groupFor(me, groupId) : requireFriend(me, to);
     const file = keep();
     if (groupId) {
-      const group = groupFor(me, groupId);
-      addGroupMessage(me, group, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0', ...replyTarget(query.get('replyTo'), (m) => m.groupId === group.id) });
+      const group = target;
+      addGroupMessage(me, group, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') === '1', ...replyTarget(query.get('replyTo'), (m) => m.groupId === group.id) });
     } else {
-      const friend = requireFriend(me, to);
-      addMessage(me, friend, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') !== '0', ...replyTarget(query.get('replyTo'), (m) => !m.groupId && between(m, me.username, friend.username)) });
+      const friend = target;
+      addMessage(me, friend, { file, type, sticker: true, disappearAfter: query.get('disappearAfter') === '1', ...replyTarget(query.get('replyTo'), (m) => !m.groupId && between(m, me.username, friend.username)) });
     }
     return {};
   } else if (purpose === 'live-media') {
@@ -992,7 +996,7 @@ async function handleUpload(req, me, query) {
   } else {
     const groupId = query.get('group');
     const viewOnce = query.get('viewOnce') === '1' && kind !== 'audio';
-    const disappearAfter = query.get('disappearAfter') !== '0';
+    const disappearAfter = query.get('disappearAfter') === '1';
     if (groupId) {
       const group = groupFor(me, groupId);
       addGroupMessage(me, group, { file: keep(), type, voice: kind === 'audio', viewOnce, disappearAfter, ...replyTarget(query.get('replyTo'), (m) => m.groupId === group.id) });
@@ -1152,6 +1156,24 @@ function eraseUser(user) {
   endCallsOf(name, 'The other person left Amoura.');
   removeGroupVoiceParticipant(name);
   delete db.pushSubscriptions?.[name];
+
+  // Leave every group, so a new account with this username can't inherit them.
+  for (const group of Object.values(db.groups)) {
+    remove(group.members, name);
+    if (!group.members.length) {
+      for (const m of db.messages) if (m.groupId === group.id) deleteFile(m.file);
+      db.messages = db.messages.filter((m) => m.groupId !== group.id);
+      db.scheduledMessages = db.scheduledMessages.filter((item) => item.groupId !== group.id);
+      delete db.chatPins[`group:${group.id}`];
+      delete db.groups[group.id];
+    } else if (group.owner === name) {
+      group.owner = group.members[0];
+    }
+  }
+  delete db.chatSettings[name];
+  for (const store of [db.chatPins, db.chatBackgrounds, db.chatBackgroundRequests]) {
+    for (const key of Object.keys(store)) if (key.split(':').includes(name)) delete store[key];
+  }
 
   const kept = [];
   for (const m of db.messages) {
@@ -1404,7 +1426,8 @@ async function handleApi(req, res, url) {
       const group = groupFor(me, second);
       const key = groupChatKey(group.id);
       const settings = chatSettingsFor(me, key);
-      const messages = db.messages.filter((m) => m.groupId === group.id && m.at > settings.clearedAt);
+      const now = Date.now();
+      const messages = db.messages.filter((m) => m.groupId === group.id && m.at > settings.clearedAt && (!m.expiresAt || m.expiresAt > now));
       const pinnedMessage = messages.find((m) => m.id === settings.pinnedMessageId);
       return sendJson(res, 200, {
         messages: messages.slice(-300).map(publicMessage),
@@ -1444,7 +1467,8 @@ async function handleApi(req, res, url) {
       const friend = requireFriend(me, second);
       const key = directChatKey(me.username, friend.username);
       const settings = chatSettingsFor(me, key);
-      const list = db.messages.filter((m) => between(m, me.username, friend.username) && m.at > settings.clearedAt);
+      const now = Date.now();
+      const list = db.messages.filter((m) => between(m, me.username, friend.username) && m.at > settings.clearedAt && (!m.expiresAt || m.expiresAt > now));
       const backgroundKey = chatKey(me.username, friend.username);
       const request = db.chatBackgroundRequests[backgroundKey];
       const pinnedMessage = list.find((m) => m.id === settings.pinnedMessageId);
@@ -1622,7 +1646,7 @@ async function handleApi(req, res, url) {
     if (!play && !text && !sticker) fail(400, 'Write a message or choose a sticker.');
     if (play?.buzz) rateLimit(`buzz:${me.username}`, 5, 60 * 1000);
     return sendJson(res, 200, addGroupMessage(me, group, {
-      text, sticker: sticker || null, ...play, disappearAfter: body.disappearAfter !== false,
+      text, sticker: sticker || null, ...play, disappearAfter: body.disappearAfter === true,
       ...replyTarget(body.replyTo, (m) => m.groupId === group.id),
     }));
   }
@@ -1637,7 +1661,7 @@ async function handleApi(req, res, url) {
       || scheduledAt > Date.now() + 30 * DAY) fail(400, 'Choose a time between one minute and 30 days from now.');
     db.scheduledMessages.push({
       id: newId(), from: me.username, groupId: group.id,
-      text, at: scheduledAt, disappearAfter: body.disappearAfter !== false,
+      text, at: scheduledAt, disappearAfter: body.disappearAfter === true,
     });
     save();
     return sendJson(res, 200, { scheduledAt });
@@ -1833,7 +1857,7 @@ async function handleApi(req, res, url) {
         || scheduledAt > Date.now() + 30 * DAY) fail(400, 'Choose a time between one minute and 30 days from now.');
       db.scheduledMessages.push({
         id: newId(), from: me.username, to: friend.username,
-        text, at: scheduledAt, disappearAfter: body.disappearAfter !== false,
+        text, at: scheduledAt, disappearAfter: body.disappearAfter === true,
       });
       save();
       return sendJson(res, 200, { scheduledAt });
@@ -1849,7 +1873,7 @@ async function handleApi(req, res, url) {
     if (!play && !text && !recommended && !sticker) fail(400, 'Write something first.');
     if (play?.buzz) rateLimit(`buzz:${me.username}`, 5, 60 * 1000);
     return sendJson(res, 200, addMessage(me, friend, {
-      text, card: recommended, sticker: sticker || null, ...play, disappearAfter: body.disappearAfter !== false,
+      text, card: recommended, sticker: sticker || null, ...play, disappearAfter: body.disappearAfter === true,
       ...replyTarget(body.replyTo, (m) => !m.groupId && between(m, me.username, friend.username)),
     }));
   }
@@ -1935,9 +1959,75 @@ async function handleApi(req, res, url) {
 
 // ----------------------------------------------------------- static files ---
 
+// Page shell is built here (not from a separate index.html) so the site always
+// opens the same way and search engines get real title, description and text.
+function publicOrigin(req) {
+  if (APP_URL) return APP_URL;
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!host) return '';
+  const proto = (req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http')).split(',')[0].trim();
+  return `${proto}://${host}`.replace(/\/+$/, '');
+}
+
+function appPageHtml(req) {
+  const origin = publicOrigin(req);
+  const title = 'Amoura · chat, call and connect';
+  const description = 'Amoura is a private chat and call app. Message friends, join groups, share moments, and stay in touch in the browser or as an installed app.';
+  const canonical = origin ? `${origin}/` : '/';
+  const image = origin ? `${origin}/icons/icon-512.png` : '/icons/icon-512.png';
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>${title}</title>
+  <meta name="description" content="${description}">
+  <meta name="application-name" content="Amoura">
+  <meta name="theme-color" content="#090f1b">
+  <meta name="robots" content="index,follow">
+  <link rel="canonical" href="${canonical}">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Amoura">
+  <meta property="og:title" content="${title}">
+  <meta property="og:description" content="${description}">
+  <meta property="og:url" content="${canonical}">
+  <meta property="og:image" content="${image}">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="${title}">
+  <meta name="twitter:description" content="${description}">
+  <meta name="twitter:image" content="${image}">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Amoura">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="root">
+    <main class="seo-landing" style="max-width:28rem;margin:2rem auto;padding:1.25rem;font-family:system-ui,sans-serif;color:#e8eef8;line-height:1.5">
+      <h1 style="font-size:1.6rem;margin:0 0 .5rem">Amoura</h1>
+      <p style="margin:0 0 1rem;opacity:.85">${description}</p>
+      <p style="margin:0;opacity:.7">Opening the app… If nothing appears, check your connection and refresh.</p>
+    </main>
+  </div>
+  <div id="call-layer" hidden></div>
+  <div id="modal-layer" hidden></div>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+  <noscript>
+    <p style="max-width:28rem;margin:2rem auto;padding:1rem;font-family:system-ui,sans-serif">
+      Amoura needs JavaScript to chat and call. Enable JavaScript, then reload this page.
+    </p>
+  </noscript>
+  <script src="/calls.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>`;
+}
+
 const STATIC_FILES = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/reset-password': ['index.html', 'text/html; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/calls.js': ['calls.js', 'text/javascript; charset=utf-8'],
@@ -1969,6 +2059,38 @@ async function handleRequest(req, res) {
     if (url.pathname === '/favicon.ico') {
       res.writeHead(204);
       return res.end();
+    }
+    // App shell (and password-reset URL) — no separate index.html file.
+    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/reset-password')) {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      });
+      return res.end(appPageHtml(req));
+    }
+    if (req.method === 'GET' && url.pathname === '/robots.txt') {
+      const host = publicOrigin(req);
+      const body = [
+        'User-agent: *',
+        'Allow: /',
+        'Disallow: /api/',
+        'Disallow: /media/',
+        host ? `Sitemap: ${host}/sitemap.xml` : '',
+        '',
+      ].filter(Boolean).join('\n');
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+      return res.end(body);
+    }
+    if (req.method === 'GET' && url.pathname === '/sitemap.xml') {
+      const host = publicOrigin(req);
+      const loc = host ? `${host}/` : '/';
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>${loc}</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
+</urlset>
+`;
+      res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+      return res.end(xml);
     }
     if (req.method === 'GET' && has(STATIC_FILES, url.pathname)) {
       const [file, type] = STATIC_FILES[url.pathname];

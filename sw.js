@@ -4,7 +4,7 @@
 // Only the app's own files are kept. Messages, pictures and everything else
 // private always come live from the server and are never stored here.
 
-const CACHE = 'amoura-shell-v10';
+const CACHE = 'amoura-shell-v11';
 const SHARED = 'amoura-shared'; // one picture, waiting for you to pick who gets it
 const SHELL = ['/', '/styles.css', '/app.js', '/calls.js', '/icons/icon-192.png'];
 

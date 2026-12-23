@@ -736,6 +736,7 @@ function leaveChat() {
 function closeConversation() {
   chatWith = null;
   groupWith = null;
+  try { sessionStorage.removeItem('amoura-open'); } catch {}
   render();
 }
 
@@ -751,6 +752,7 @@ function openChat(username) {
   chatWith = username;
   shownBackgroundRequest = null;
   messages = [];
+  try { sessionStorage.setItem('amoura-open', JSON.stringify({ type: 'direct', id: username })); } catch {}
   render();
 }
 
@@ -1006,7 +1008,7 @@ async function renderChats(main) {
   const chatAvatar = avatar({ ...friend, avatar: initialSettings.image || friend.avatar });
   const chatTitle = h('strong', { class: 'clickable', onclick: () => openProfile(who) }, initialSettings.title || friend.name);
   const typing = h('div', { class: 'typing' });
-  const disappearAfter = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Disappear after 24 hours' });
+  const disappearAfter = h('input', { type: 'checkbox', checked: false, 'aria-label': 'Disappear after 24 hours' });
   let lastTypingPing = 0;
 
   const input = h('textarea', {
@@ -2216,6 +2218,7 @@ function connect() {
   // After a dropped connection, catch up on anything we missed.
   on('ready', attempt(async () => {
     await refresh();
+    if (chatParts?.groupId) return updateGroupChat();
     if (chatParts) {
       const { username } = chatParts;
       const data = await api(`/api/messages/${username}`);
@@ -2303,8 +2306,13 @@ function connect() {
   on('call', (event) => Calls.onEvent(event));
   on('group-call', (event) => GroupCalls.onEvent(event));
   stream.onerror = () => {
-    // The browser retries by itself. If our session is gone, go to sign in.
-    api('/api/state').catch(() => {});
+    // EventSource reconnects on its own. Only check the session after a short
+    // pause so a brief network blip does not force a full sign-out loop.
+    clearTimeout(stream._sessionCheck);
+    stream._sessionCheck = setTimeout(() => {
+      if (!stream || stream.readyState === EventSource.CLOSED) return;
+      api('/api/state').catch(() => {});
+    }, 4000);
   };
 }
 
@@ -2383,6 +2391,15 @@ async function start() {
   restorePushSubscription().catch((error) => console.warn('Could not restore background notifications:', error.name));
   followInviteLink();
   attempt(receiveShared)();
+  // After a disconnect or page reload, put the user back in the chat they had open
+  // (unless an invite hash already opened one).
+  if (!chatWith && !groupWith) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem('amoura-open') || 'null');
+      if (saved?.type === 'direct' && friendOf(saved.id)) openChat(saved.id);
+      else if (saved?.type === 'group' && (state.groups || []).some((g) => g.id === saved.id)) openGroup(saved.id);
+    } catch {}
+  }
   if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) {
     setTimeout(maybePromptForNotifications, 0);
   }
@@ -2404,7 +2421,15 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
 Calls.init({ api, clientId, toast, nameOf: (u) => friendOf(u)?.name || `@${u}` });
 GroupCalls.init({ api, clientId, toast, selfName: () => state?.me?.name || 'You' });
 start();
-function openGroup(id) { rememberChat(); view = 'groups'; groupWith = id; chatWith = null; render(); }
+function openGroup(id) {
+  rememberChat();
+  view = 'groups';
+  groupWith = id;
+  chatWith = null;
+  messages = [];
+  try { sessionStorage.setItem('amoura-open', JSON.stringify({ type: 'group', id })); } catch {}
+  render();
+}
 
 async function renderGroups(main) {
   const groups = (state.groups || []).filter((group) => Boolean(group.chat?.archived) === showArchivedGroups);
@@ -2475,8 +2500,16 @@ async function renderGroupChat(main, id) {
   let groupImage = group.chat?.image
     ? h('img', { class: 'community-image', src: group.chat.image, alt: '' })
     : h('div', { class: 'community-symbol small' }, group.kind === 'community' ? '✧' : '◈');
-  const input = h('textarea', { placeholder: 'Message…', maxLength: 4000, 'aria-label': `Message ${group.name}` });
-  const disappearAfter = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Disappear after 24 hours' });
+  const input = h('textarea', {
+    placeholder: 'Message…', maxLength: 4000, 'aria-label': `Message ${group.name}`,
+    onkeydown: (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        send();
+      }
+    },
+  });
+  const disappearAfter = h('input', { type: 'checkbox', checked: false, 'aria-label': 'Disappear after 24 hours' });
   const send = attempt(async () => {
     const text = input.value.trim(); if (!text) return;
     emptied(input);
